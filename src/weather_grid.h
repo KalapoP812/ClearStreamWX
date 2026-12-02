@@ -1,0 +1,137 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace cswx
+{
+constexpr int kWeatherSlices = 31;
+constexpr int kGridCellFloats = kWeatherSlices + 1;  // 31 cloud slices + 1 surface precip rate (mm/h)
+constexpr int kMaxGridN = 65;
+constexpr uint32_t kGridMagic = 0x52474D4Fu;
+constexpr size_t kMaxGridTableBytes = 64 + static_cast<size_t>(kMaxGridN) * kMaxGridN * kGridCellFloats * sizeof(float);
+
+constexpr wchar_t kIpcMappingName[] = L"Local\\ClearStreamWX_IPC_v1";
+constexpr uint32_t kIpcMagic = 0x58575343u;  // 'CSWX'
+constexpr uint32_t kIpcVersion = 2;
+
+enum class Provider : uint32_t
+{
+    NoaaGfs = 0,
+    DwdIcon = 1,
+};
+
+struct WeatherSettings
+{
+    bool dynamic_clouds = false;
+    Provider provider = Provider::NoaaGfs;
+    bool icon_eu = true;
+    bool historical = false;
+    float scatter = 0.5f;
+    float cell_blend = 0.75f;
+    float grid_smooth = 0.0f;
+};
+
+// Shared memory layout between ClearStreamWX.addon64 and ClearStreamWX.exe.
+struct SharedState
+{
+    uint32_t magic;
+    uint32_t version;
+    uint32_t settings_seq;  // Incremented by .exe or .addon64 whenever settings change
+    uint32_t dynamic_clouds;
+    uint32_t provider;      // 0 = NOAA GFS, 1 = DWD ICON
+    uint32_t icon_eu;
+    uint32_t historical;
+    float scatter;
+    float cell_blend;
+    float grid_smooth;
+
+    // Telemetry updated by ClearStreamWX.addon64 for the UI & live map
+    uint32_t sim_connected;
+    uint32_t session_active;
+    uint32_t hook_active;
+    uint32_t active_grid_n;
+    double plane_lat;
+    double plane_lon;
+    int64_t sim_utc_s;
+    char status_text[128];
+};
+
+// Parabolic cloud-slice height bounds matching MSFS's 31 cloud volume slices (0..15,015.625 m MSL).
+inline bool slice_covers(double base_m, double top_m, int k)
+{
+    if (k < 0 || k >= kWeatherSlices || !(top_m > base_m))
+        return false;
+    const double lo = 15.625 * k * k;
+    const double hi = 15.625 * (k + 1) * (k + 1);
+    const double overlap = std::max(0.0, std::min(top_m, hi) - std::max(base_m, lo));
+    return overlap / std::min(std::max(top_m - base_m, 1.0), hi - lo) >= 0.5;
+}
+
+// Smooth the 2D grid of cloud slices (0..slices-1) with a 3x3 tent filter [1 2 1; 2 4 2; 1 2 1]/16
+// to soften sharp overcast-to-clear cell boundaries. amount in [0, 1] blends 0 -> 1 -> 2 passes.
+inline void smooth_grid_slices(uint8_t *table, int grid_n, int slices, int stride_floats, float amount)
+{
+    if (!(amount > 0.0f) || grid_n < 2)
+        return;
+    const float clamped = std::clamp(amount, 0.0f, 1.0f);
+    const int n_cells = grid_n * grid_n;
+    std::vector<float> buf_a(static_cast<size_t>(n_cells) * slices);
+    std::vector<float> buf_b(static_cast<size_t>(n_cells) * slices);
+    float *base = reinterpret_cast<float *>(table + 64);
+    for (int i = 0; i < n_cells; ++i)
+        for (int k = 0; k < slices; ++k)
+            buf_a[static_cast<size_t>(i) * slices + k] = base[static_cast<size_t>(i) * stride_floats + k];
+
+    auto blur_pass = [&](const std::vector<float> &src, std::vector<float> &dst) {
+        for (int gy = 0; gy < grid_n; ++gy)
+        {
+            const int y0 = std::max(0, gy - 1), y2 = std::min(grid_n - 1, gy + 1);
+            for (int gx = 0; gx < grid_n; ++gx)
+            {
+                const int x0 = std::max(0, gx - 1), x2 = std::min(grid_n - 1, gx + 1);
+                const size_t o = static_cast<size_t>(gy * grid_n + gx) * slices;
+                const size_t idx[9] = {
+                    static_cast<size_t>(y0 * grid_n + x0) * slices, static_cast<size_t>(y0 * grid_n + gx) * slices,
+                    static_cast<size_t>(y0 * grid_n + x2) * slices, static_cast<size_t>(gy * grid_n + x0) * slices,
+                    o,                                              static_cast<size_t>(gy * grid_n + x2) * slices,
+                    static_cast<size_t>(y2 * grid_n + x0) * slices, static_cast<size_t>(y2 * grid_n + gx) * slices,
+                    static_cast<size_t>(y2 * grid_n + x2) * slices,
+                };
+                for (int k = 0; k < slices; ++k)
+                {
+                    dst[o + k] = (src[idx[0] + k] + 2.0f * src[idx[1] + k] + src[idx[2] + k] +
+                                  2.0f * src[idx[3] + k] + 4.0f * src[idx[4] + k] + 2.0f * src[idx[5] + k] +
+                                  src[idx[6] + k] + 2.0f * src[idx[7] + k] + src[idx[8] + k]) *
+                                 (1.0f / 16.0f);
+                }
+            }
+        }
+    };
+
+    blur_pass(buf_a, buf_b);
+    if (clamped <= 0.5f)
+    {
+        const float w = clamped * 2.0f;
+        for (int i = 0; i < n_cells; ++i)
+            for (int k = 0; k < slices; ++k)
+                base[static_cast<size_t>(i) * stride_floats + k] =
+                    buf_a[static_cast<size_t>(i) * slices + k] +
+                    w * (buf_b[static_cast<size_t>(i) * slices + k] - buf_a[static_cast<size_t>(i) * slices + k]);
+    }
+    else
+    {
+        blur_pass(buf_b, buf_a);
+        const float w = (clamped - 0.5f) * 2.0f;
+        for (int i = 0; i < n_cells; ++i)
+            for (int k = 0; k < slices; ++k)
+                base[static_cast<size_t>(i) * stride_floats + k] =
+                    buf_b[static_cast<size_t>(i) * slices + k] +
+                    w * (buf_a[static_cast<size_t>(i) * slices + k] - buf_b[static_cast<size_t>(i) * slices + k]);
+    }
+}
+} // namespace cswx

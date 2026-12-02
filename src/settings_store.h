@@ -1,0 +1,196 @@
+#pragma once
+
+#include "weather_grid.h"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <shlobj.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+namespace cswx
+{
+inline std::filesystem::path data_dir()
+{
+    PWSTR appdata = nullptr;
+    std::filesystem::path dir;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &appdata)) && appdata)
+    {
+        dir = std::filesystem::path(appdata) / "ClearStreamWX";
+        CoTaskMemFree(appdata);
+    }
+    else
+    {
+        dir = std::filesystem::current_path() / "ClearStreamWXData";
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return dir;
+}
+
+inline std::filesystem::path settings_path()
+{
+    return data_dir() / "settings.ini";
+}
+
+inline WeatherSettings load_settings_ini()
+{
+    WeatherSettings s;
+    std::ifstream in(settings_path());
+    if (!in.is_open())
+        return s;
+    std::string line;
+    while (std::getline(in, line))
+    {
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos || line.empty() || line[0] == ';')
+            continue;
+        auto trim = [](std::string str) {
+            const size_t a = str.find_first_not_of(" \t\r\n");
+            const size_t b = str.find_last_not_of(" \t\r\n");
+            return (a == std::string::npos) ? std::string() : str.substr(a, b - a + 1);
+        };
+        const std::string key = trim(line.substr(0, eq));
+        const std::string val = trim(line.substr(eq + 1));
+        if (key.empty() || val.empty())
+            continue;
+        try
+        {
+            const float f = std::stof(val);
+            if (key == "dynamic_clouds")
+                s.dynamic_clouds = f > 0.0f;
+            else if (key == "provider")
+                s.provider = (f >= 0.5f) ? Provider::DwdIcon : Provider::NoaaGfs;
+            else if (key == "icon_eu")
+                s.icon_eu = f > 0.0f;
+            else if (key == "historical")
+                s.historical = f > 0.0f;
+            else if (key == "scatter")
+                s.scatter = std::clamp(f, 0.0f, 1.0f);
+            else if (key == "cell_blend")
+                s.cell_blend = std::clamp(f, 0.0f, 1.0f);
+            else if (key == "grid_smooth")
+                s.grid_smooth = std::clamp(f, 0.0f, 1.0f);
+        }
+        catch (...)
+        {
+        }
+    }
+    return s;
+}
+
+inline bool save_settings_ini(const WeatherSettings &s)
+{
+    std::ofstream out(settings_path(), std::ios::trunc);
+    if (!out.is_open())
+        return false;
+    out << "; ClearStream WX settings\n";
+    out << "dynamic_clouds = " << (s.dynamic_clouds ? 1 : 0) << "\n";
+    out << "provider = " << static_cast<uint32_t>(s.provider) << "\n";
+    out << "icon_eu = " << (s.icon_eu ? 1 : 0) << "\n";
+    out << "historical = " << (s.historical ? 1 : 0) << "\n";
+    out << "scatter = " << s.scatter << "\n";
+    out << "cell_blend = " << s.cell_blend << "\n";
+    out << "grid_smooth = " << s.grid_smooth << "\n";
+    return out.good();
+}
+
+class IpcChannel
+{
+public:
+    IpcChannel() = default;
+    ~IpcChannel() { close(); }
+
+    IpcChannel(const IpcChannel &) = delete;
+    IpcChannel &operator=(const IpcChannel &) = delete;
+
+    bool open()
+    {
+        if (view_)
+            return true;
+        handle_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(SharedState),
+                                     kIpcMappingName);
+        if (!handle_)
+            return false;
+        const bool existed = (GetLastError() == ERROR_ALREADY_EXISTS);
+        view_ = static_cast<SharedState *>(MapViewOfFile(handle_, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedState)));
+        if (!view_)
+        {
+            CloseHandle(handle_);
+            handle_ = nullptr;
+            return false;
+        }
+        if (!existed || view_->magic != kIpcMagic || view_->version != kIpcVersion)
+        {
+            std::memset(view_, 0, sizeof(SharedState));
+            view_->magic = kIpcMagic;
+            view_->version = kIpcVersion;
+            const WeatherSettings s = load_settings_ini();
+            write_settings(s, 1);
+            std::snprintf(view_->status_text, sizeof(view_->status_text), "Waiting for MSFS 2024...");
+        }
+        return true;
+    }
+
+    void close()
+    {
+        if (view_)
+        {
+            UnmapViewOfFile(view_);
+            view_ = nullptr;
+        }
+        if (handle_)
+        {
+            CloseHandle(handle_);
+            handle_ = nullptr;
+        }
+    }
+
+    SharedState *ptr() const { return view_; }
+
+    void write_settings(const WeatherSettings &s, uint32_t seq_override = 0)
+    {
+        if (!view_)
+            return;
+        view_->dynamic_clouds = s.dynamic_clouds ? 1u : 0u;
+        view_->provider = static_cast<uint32_t>(s.provider);
+        view_->icon_eu = s.icon_eu ? 1u : 0u;
+        view_->historical = s.historical ? 1u : 0u;
+        view_->scatter = s.scatter;
+        view_->cell_blend = s.cell_blend;
+        view_->grid_smooth = s.grid_smooth;
+        view_->settings_seq = seq_override ? seq_override : (view_->settings_seq + 1);
+    }
+
+    WeatherSettings read_settings() const
+    {
+        WeatherSettings s;
+        if (!view_)
+            return s;
+        s.dynamic_clouds = view_->dynamic_clouds != 0;
+        s.provider = (view_->provider >= 1) ? Provider::DwdIcon : Provider::NoaaGfs;
+        s.icon_eu = view_->icon_eu != 0;
+        s.historical = view_->historical != 0;
+        s.scatter = std::clamp(view_->scatter, 0.0f, 1.0f);
+        s.cell_blend = std::clamp(view_->cell_blend, 0.0f, 1.0f);
+        s.grid_smooth = std::clamp(view_->grid_smooth, 0.0f, 1.0f);
+        return s;
+    }
+
+private:
+    HANDLE handle_ = nullptr;
+    SharedState *view_ = nullptr;
+};
+} // namespace cswx

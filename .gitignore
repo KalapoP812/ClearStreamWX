@@ -1,0 +1,11 @@
+build/
+out/
+x64/
+.vs/
+.vscode/
+*.user
+*.log
+*.ini
+*.pdb
+*.ilk
+*.obj

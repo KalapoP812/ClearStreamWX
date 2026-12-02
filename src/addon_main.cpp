@@ -1,0 +1,2422 @@
+#define IMGUI_DISABLE_INCLUDE_IMCONFIG_H
+#include <reshade.hpp>
+
+#include "dwd_icon.h"
+#include "noaa_gfs.h"
+#include "settings_store.h"
+#include "weather_grid.h"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#pragma warning(push, 0)
+#include <SimConnect.h>
+#pragma warning(pop)
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace
+{
+constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
+
+// ---- Logging & IPC state
+
+std::mutex g_log_mutex;
+FILE *g_log_file = nullptr;
+bool g_log_cleared = false;
+HANDLE g_addon_mutex = nullptr;
+
+void reset_log()
+{
+    const std::lock_guard lock(g_log_mutex);
+    if (g_log_file)
+    {
+        fclose(g_log_file);
+        g_log_file = nullptr;
+    }
+    const auto p = cswx::data_dir() / "clearstream.log";
+    g_log_file = _wfsopen(p.c_str(), L"w", _SH_DENYNO);
+    g_log_cleared = true;
+}
+
+void log_msg(const char *fmt, ...)
+{
+    const std::lock_guard lock(g_log_mutex);
+    if (!g_log_file)
+    {
+        const auto p = cswx::data_dir() / "clearstream.log";
+        g_log_file = _wfsopen(p.c_str(), g_log_cleared ? L"a" : L"w", _SH_DENYNO);
+        g_log_cleared = true;
+    }
+    if (!g_log_file)
+        return;
+    SYSTEMTIME st = {};
+    GetLocalTime(&st);
+    fprintf(g_log_file, "[%02u:%02u:%02u] ", st.wHour, st.wMinute, st.wSecond);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(g_log_file, fmt, ap);
+    va_end(ap);
+    fputc('\n', g_log_file);
+    fflush(g_log_file);
+}
+
+cswx::IpcChannel g_ipc;
+std::mutex g_state_mutex;
+cswx::WeatherSettings g_settings;
+uint32_t g_last_seq = 0;
+
+std::atomic<bool> g_sim_connected{false};
+std::atomic<bool> g_session_active{false};
+std::atomic<bool> g_session_reset_backup{false};
+std::atomic<bool> g_dyn_enabled{false};
+std::atomic<bool> g_hook_active{false};
+std::atomic<bool> g_capture_done{false};
+std::atomic<bool> g_tracking_cb{false};
+std::atomic<int> g_sim_cam_state{0};
+std::atomic<double> g_plane_lat{NAN};
+std::atomic<double> g_plane_lon{NAN};
+std::atomic<int64_t> g_sim_utc_s{-1};
+std::atomic<uint32_t> g_active_grid_n{0};
+
+std::string g_provider_status = "Idle";
+std::atomic<uint64_t> g_settings_ver{1};
+std::atomic<bool> g_redirect_backups{false};
+std::atomic<double> g_cb_lat{NAN};
+std::atomic<double> g_cb_lon{NAN};
+std::condition_variable g_build_cv;
+std::mutex g_build_wake_mutex;
+
+void wake_builder()
+{
+    g_build_cv.notify_one();
+}
+
+void update_tracking_cb()
+{
+    const bool en = g_capture_done.load(std::memory_order_relaxed) &&
+                    g_session_active.load(std::memory_order_relaxed) &&
+                    g_dyn_enabled.load(std::memory_order_relaxed);
+    g_tracking_cb.store(en, std::memory_order_release);
+}
+
+void sync_ipc()
+{
+    cswx::SharedState *st = g_ipc.ptr();
+    if (!st)
+        return;
+
+    bool changed = false;
+    {
+        const std::lock_guard lock(g_state_mutex);
+        if (st->settings_seq != g_last_seq && st->settings_seq != 0)
+        {
+            g_settings = g_ipc.read_settings();
+            g_last_seq = st->settings_seq;
+            cswx::save_settings_ini(g_settings);
+            g_dyn_enabled.store(g_settings.dynamic_clouds, std::memory_order_relaxed);
+            g_settings_ver.fetch_add(1, std::memory_order_relaxed);
+            update_tracking_cb();
+            changed = true;
+            log_msg("settings updated: dyn=%d prov=%u eu=%d hist=%d scatter=%.2f blend=%.2f smooth=%.2f",
+                    g_settings.dynamic_clouds, static_cast<unsigned>(g_settings.provider), g_settings.icon_eu,
+                    g_settings.historical, g_settings.scatter, g_settings.cell_blend, g_settings.grid_smooth);
+        }
+
+        st->sim_connected = g_sim_connected.load(std::memory_order_relaxed) ? 1u : 0u;
+        st->session_active = g_session_active.load(std::memory_order_relaxed) ? 1u : 0u;
+        st->hook_active = g_hook_active.load(std::memory_order_relaxed) ? 1u : 0u;
+        st->active_grid_n = g_active_grid_n.load(std::memory_order_relaxed);
+        st->plane_lat = g_plane_lat.load(std::memory_order_relaxed);
+        st->plane_lon = g_plane_lon.load(std::memory_order_relaxed);
+        st->sim_utc_s = g_sim_utc_s.load(std::memory_order_relaxed);
+        std::snprintf(st->status_text, sizeof(st->status_text), "%s", g_provider_status.c_str());
+    }
+    if (changed)
+        wake_builder();
+}
+
+// ---- SimConnect client thread
+
+std::thread g_sim_thread;
+std::atomic<bool> g_stop_threads{false};
+
+enum SimEventId : DWORD
+{
+    EV_FLIGHT_LOADED = 1,
+};
+
+struct SimTelemetry
+{
+    double lat_deg;
+    double lon_deg;
+    double zulu_sec;
+    double zulu_day;
+    double zulu_month;
+    double zulu_year;
+    double camera_state;
+};
+
+int g_sim_menu_ticks = 0;
+bool g_sim_flight_is_menu = false;
+
+bool is_menu_camera_state(int cam)
+{
+    switch (cam)
+    {
+    case 0:  // Uninitialized
+    case 10: // World Map
+    case 11: // Hangar RTC
+    case 12: // Hangar Custom / World Map
+    case 13: // Menu RTC
+    case 19: // Hangar
+    case 30: // World Map Idle / pre-spawn
+    case 32: // Main Menu
+    case 34: // Transitional UI
+    case 36: // Flight Loading screen
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool contains_ci(const char *haystack, const char *needle)
+{
+    if (!haystack || !needle || !*needle)
+        return false;
+    const size_t nlen = std::strlen(needle);
+    for (const char *p = haystack; *p; ++p)
+    {
+        size_t i = 0;
+        while (i < nlen && p[i] && std::tolower(static_cast<unsigned char>(p[i])) ==
+                                       std::tolower(static_cast<unsigned char>(needle[i])))
+        {
+            ++i;
+        }
+        if (i == nlen)
+            return true;
+    }
+    return false;
+}
+
+int64_t sim_time_to_utc(const SimTelemetry &t)
+{
+    const int yr = static_cast<int>(std::lround(t.zulu_year));
+    const int mo = static_cast<int>(std::lround(t.zulu_month));
+    const int dy = static_cast<int>(std::lround(t.zulu_day));
+    if (yr < 1970 || yr > 2100 || mo < 1 || mo > 12 || dy < 1 || dy > 31)
+        return -1;
+    struct tm tm_utc = {};
+    tm_utc.tm_year = yr - 1900;
+    tm_utc.tm_mon = mo - 1;
+    tm_utc.tm_mday = dy;
+    const time_t day_s = _mkgmtime(&tm_utc);
+    if (day_s == static_cast<time_t>(-1))
+        return -1;
+    return static_cast<int64_t>(day_s) + static_cast<int64_t>(std::floor(t.zulu_sec));
+}
+
+void set_session_active_state(bool active, const char *why, int cam, double lat, double lon)
+{
+    const bool prev = g_session_active.exchange(active, std::memory_order_acq_rel);
+    if (prev == active)
+        return;
+
+    if (active)
+    {
+        g_session_reset_backup.store(true, std::memory_order_release);
+        log_msg("intent [session]: entered flight session (%s, cam=%d, lat=%.3f, lon=%.3f)", why, cam, lat, lon);
+    }
+    else
+    {
+        g_redirect_backups.store(false, std::memory_order_release);
+        g_cb_lat.store(NAN, std::memory_order_relaxed);
+        g_cb_lon.store(NAN, std::memory_order_relaxed);
+        log_msg("intent [session]: left flight session (%s, cam=%d); ClearStream standby", why, cam);
+    }
+    update_tracking_cb();
+    wake_builder();
+}
+
+void CALLBACK sim_dispatch_cb(SIMCONNECT_RECV *pData, DWORD, void *)
+{
+    if (pData->dwID == SIMCONNECT_RECV_ID_SIMOBJECT_DATA)
+    {
+        auto *obj = static_cast<const SIMCONNECT_RECV_SIMOBJECT_DATA *>(pData);
+        if (obj->dwRequestID == 1)
+        {
+            const auto *t = reinterpret_cast<const SimTelemetry *>(&obj->dwData);
+            if (std::isfinite(t->lat_deg) && std::isfinite(t->lon_deg))
+            {
+                g_plane_lat.store(t->lat_deg, std::memory_order_relaxed);
+                g_plane_lon.store(t->lon_deg, std::memory_order_relaxed);
+            }
+            const int64_t utc = sim_time_to_utc(*t);
+            if (utc >= 0)
+                g_sim_utc_s.store(utc, std::memory_order_relaxed);
+
+            const int cam = std::isfinite(t->camera_state) ? static_cast<int>(std::lround(t->camera_state)) : 0;
+            const int prev_cam = g_sim_cam_state.exchange(cam, std::memory_order_relaxed);
+            const bool valid_coords = std::isfinite(t->lat_deg) && std::isfinite(t->lon_deg) &&
+                                      (std::abs(t->lat_deg) > 1e-4 || std::abs(t->lon_deg) > 1e-4);
+            const bool in_flight_cam = !is_menu_camera_state(cam);
+            if (in_flight_cam && valid_coords)
+                g_sim_flight_is_menu = false;
+
+            if (prev_cam != cam && (is_menu_camera_state(cam) != is_menu_camera_state(prev_cam)))
+            {
+                log_msg("intent [camera]: cam_state %d -> %d (%s, lat=%.3f, lon=%.3f)", prev_cam, cam,
+                        in_flight_cam ? "in-flight" : "menu/loading", t->lat_deg, t->lon_deg);
+            }
+
+            if (in_flight_cam && valid_coords && utc >= 0 && !g_sim_flight_is_menu)
+            {
+                g_sim_menu_ticks = 0;
+                set_session_active_state(true, "aircraft spawned", cam, t->lat_deg, t->lon_deg);
+            }
+            else
+            {
+                ++g_sim_menu_ticks;
+                if (g_session_active.load(std::memory_order_relaxed) && g_sim_menu_ticks >= 2)
+                    set_session_active_state(false, "menu/loading", cam, t->lat_deg, t->lon_deg);
+            }
+        }
+    }
+    else if (pData->dwID == SIMCONNECT_RECV_ID_EVENT_FILENAME)
+    {
+        const auto *fn = static_cast<const SIMCONNECT_RECV_EVENT_FILENAME *>(pData);
+        if (fn->uEventID == EV_FLIGHT_LOADED)
+        {
+            const bool is_menu = contains_ci(fn->szFileName, "mainmenu");
+            g_sim_flight_is_menu = is_menu;
+            if (is_menu)
+            {
+                g_sim_menu_ticks = 2;
+                set_session_active_state(false, "MAINMENU.FLT", g_sim_cam_state.load(std::memory_order_relaxed), 0.0,
+                                         0.0);
+            }
+        }
+    }
+    else if (pData->dwID == SIMCONNECT_RECV_ID_QUIT)
+    {
+        g_sim_connected.store(false, std::memory_order_relaxed);
+        set_session_active_state(false, "sim quit", 0, 0.0, 0.0);
+    }
+}
+
+void sim_worker()
+{
+    log_msg("SimConnect worker started");
+    while (!g_stop_threads.load(std::memory_order_relaxed))
+    {
+        HANDLE hSim = nullptr;
+        if (FAILED(SimConnect_Open(&hSim, "ClearStreamWX", nullptr, 0, nullptr, 0)))
+        {
+            g_sim_connected.store(false, std::memory_order_relaxed);
+            for (int i = 0; i < 20 && !g_stop_threads.load(); ++i)
+                Sleep(100);
+            continue;
+        }
+        log_msg("SimConnect connected");
+        g_sim_connected.store(true, std::memory_order_relaxed);
+        g_sim_menu_ticks = 0;
+        g_sim_flight_is_menu = false;
+
+        SimConnect_AddToDataDefinition(hSim, 1, "PLANE LATITUDE", "degrees");
+        SimConnect_AddToDataDefinition(hSim, 1, "PLANE LONGITUDE", "degrees");
+        SimConnect_AddToDataDefinition(hSim, 1, "ZULU TIME", "seconds");
+        SimConnect_AddToDataDefinition(hSim, 1, "ZULU DAY OF MONTH", "number");
+        SimConnect_AddToDataDefinition(hSim, 1, "ZULU MONTH OF YEAR", "number");
+        SimConnect_AddToDataDefinition(hSim, 1, "ZULU YEAR", "number");
+        SimConnect_AddToDataDefinition(hSim, 1, "CAMERA STATE", "Enum");
+        SimConnect_RequestDataOnSimObject(hSim, 1, 1, SIMCONNECT_OBJECT_ID_USER, SIMCONNECT_PERIOD_SECOND,
+                                          SIMCONNECT_DATA_REQUEST_FLAG_DEFAULT);
+        SimConnect_SubscribeToSystemEvent(hSim, EV_FLIGHT_LOADED, "FlightLoaded");
+
+        while (!g_stop_threads.load(std::memory_order_relaxed) && g_sim_connected.load(std::memory_order_relaxed))
+        {
+            SimConnect_CallDispatch(hSim, sim_dispatch_cb, nullptr);
+            sync_ipc();
+
+            cswx::WeatherSettings s;
+            {
+                const std::lock_guard lock(g_state_mutex);
+                s = g_settings;
+            }
+            const bool session_on = g_session_active.load(std::memory_order_relaxed);
+            const double sim_lat = g_plane_lat.load(std::memory_order_relaxed);
+            const double sim_lon = g_plane_lon.load(std::memory_order_relaxed);
+            const double cb_lat = g_cb_lat.load(std::memory_order_relaxed);
+            const double cb_lon = g_cb_lon.load(std::memory_order_relaxed);
+            const double use_lat = std::isfinite(cb_lat) ? cb_lat : sim_lat;
+            const double use_lon = std::isfinite(cb_lon) ? cb_lon : sim_lon;
+            const int64_t utc = g_sim_utc_s.load(std::memory_order_relaxed);
+
+            const bool use_gfs = session_on && s.dynamic_clouds && (s.provider == cswx::Provider::NoaaGfs);
+            const bool use_icon = session_on && s.dynamic_clouds && (s.provider == cswx::Provider::DwdIcon);
+
+            noaa_gfs::set_params(s.scatter, s.cell_blend, s.grid_smooth);
+            noaa_gfs::set_time(utc, s.historical);
+            noaa_gfs::set_active(use_gfs);
+
+            dwd_icon::set_params(s.scatter, s.cell_blend, s.grid_smooth);
+            dwd_icon::set_time(utc, s.historical);
+            dwd_icon::set_active(use_icon, s.icon_eu, use_lat, use_lon);
+
+            Sleep(100);
+        }
+
+        SimConnect_Close(hSim);
+        g_sim_connected.store(false, std::memory_order_relaxed);
+        g_sim_cam_state.store(0, std::memory_order_relaxed);
+        set_session_active_state(false, "SimConnect disconnected", 0, 0.0, 0.0);
+        log_msg("SimConnect disconnected");
+    }
+}
+
+// ---- Clean-room D3D12 / ReShade weather-map texture injection
+
+struct DescriptorEntry
+{
+    reshade::api::descriptor_type type = reshade::api::descriptor_type::shader_resource_view;
+    uint64_t view_or_buf = 0;
+    uint64_t buf_offset = 0;
+    uint64_t buf_size = 0;
+};
+
+struct BoundSlot
+{
+    uint64_t heap = 0;
+    uint32_t offset = 0;
+    uint32_t count = 0;
+};
+
+struct CmdState
+{
+    reshade::api::pipeline compute_pso = {0};
+    reshade::api::pipeline_layout compute_layout = {0};
+    std::unordered_map<uint32_t, BoundSlot> tables;
+    std::unordered_map<uint32_t, std::vector<DescriptorEntry>> pushed;
+};
+
+struct CbBinding
+{
+    uint64_t buf = 0;
+    uint64_t offset = 0;
+    uint64_t size = 0;
+};
+
+struct CbTransform
+{
+    bool valid = false;
+    float p0[4] = {};
+    float p2[4] = {};
+    float g110[4] = {};
+    float g111[4] = {};
+    float g112[4] = {};
+    float g117[4] = {};
+};
+
+std::mutex g_pso_mutex;
+std::unordered_map<uint64_t, bool> g_cloud_psos;
+std::atomic<bool> g_has_cloud_pso{false};
+std::atomic<uint64_t> g_fast_cloud_pso{0};
+thread_local uint64_t tl_cloud_cmd = 0;
+std::atomic<uint64_t> g_active_cloud_cmd{0};
+
+// Pre-capture GPU descriptor/resource state (idle once g_capture_done == true)
+std::mutex g_gpu_mutex;
+std::unordered_map<uint64_t, uint64_t> g_view_to_res;
+std::unordered_map<uint64_t, reshade::api::resource_desc> g_res_descs;
+std::unordered_map<uint64_t, std::unordered_map<uint32_t, DescriptorEntry>> g_heap_slots;
+std::unordered_map<uint64_t, CmdState> g_cmd_states;
+
+// Lightweight CBV tracking (paged bitmask array for O(1) lookup, zero per-slot allocations)
+struct CbHeapPage
+{
+    std::array<uint64_t, 16> present{};
+    std::array<CbBinding, 1024> slots{};
+};
+
+struct CbHeapTable
+{
+    std::vector<std::unique_ptr<CbHeapPage>> pages;
+
+    void set(uint32_t idx, const CbBinding &b)
+    {
+        const uint32_t pi = idx >> 10;
+        if (pi >= 4096u)
+            return;
+        const uint32_t si = idx & 1023u;
+        if (pi >= pages.size())
+            pages.resize(pi + 1u);
+        if (!pages[pi])
+            pages[pi] = std::make_unique<CbHeapPage>();
+        pages[pi]->slots[si] = b;
+        pages[pi]->present[si >> 6] |= (1ULL << (si & 63u));
+    }
+
+    bool get(uint32_t idx, CbBinding &out) const
+    {
+        const uint32_t pi = idx >> 10;
+        if (pi >= pages.size() || !pages[pi])
+            return false;
+        const uint32_t si = idx & 1023u;
+        const CbHeapPage *pg = pages[pi].get();
+        if ((pg->present[si >> 6] & (1ULL << (si & 63u))) == 0)
+            return false;
+        out = pg->slots[si];
+        return out.buf != 0;
+    }
+};
+
+struct TlCmdTable
+{
+    uint64_t cmd = 0;
+    BoundSlot table{};
+};
+thread_local std::array<TlCmdTable, 4> tl_cmd_cb{};
+thread_local uint32_t tl_cmd_cb_next = 0;
+
+std::mutex g_cb_mutex;
+constexpr size_t kMaxFastCbHeaps = 64;
+std::array<std::atomic<uint64_t>, kMaxFastCbHeaps> g_cb_heaps{};
+std::atomic<uint32_t> g_cb_heap_count{0};
+std::unordered_map<uint64_t, CbHeapTable> g_cb_heap_slots;
+std::unordered_map<uint64_t, BoundSlot> g_cmd_cb_table;
+uint32_t g_cb_table_param = UINT32_MAX;
+uint32_t g_cb1_slot = UINT32_MAX;  // Global (4800 B)
+uint32_t g_cb2_slot = UINT32_MAX;  // PostProcess (832 B)
+CbBinding g_last_cb1{};
+CbBinding g_last_cb2{};
+bool g_cb1_needs_barrier = false;
+bool g_cb2_needs_barrier = false;
+
+bool is_cb_descriptor(reshade::api::descriptor_type t)
+{
+    return t == reshade::api::descriptor_type::constant_buffer ||
+           t == reshade::api::descriptor_type::constant_buffer_with_dynamic_offset;
+}
+
+bool is_known_cb_heap(uint64_t heap)
+{
+    const uint32_t n = std::min<uint32_t>(g_cb_heap_count.load(std::memory_order_acquire), kMaxFastCbHeaps);
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        if (g_cb_heaps[i].load(std::memory_order_relaxed) == heap)
+            return true;
+    }
+    return false;
+}
+
+void register_cb_heap_locked(uint64_t heap)
+{
+    if (heap == 0)
+        return;
+    const uint32_t n = g_cb_heap_count.load(std::memory_order_relaxed);
+    for (uint32_t i = 0; i < std::min<uint32_t>(n, kMaxFastCbHeaps); ++i)
+    {
+        if (g_cb_heaps[i].load(std::memory_order_relaxed) == heap)
+            return;
+    }
+    if (n < kMaxFastCbHeaps)
+    {
+        g_cb_heaps[n].store(heap, std::memory_order_relaxed);
+        g_cb_heap_count.store(n + 1, std::memory_order_release);
+    }
+}
+
+struct CapturedTargets
+{
+    std::array<reshade::api::resource, 2> cloud_maps = {{ {0}, {0} }};
+    std::array<reshade::api::resource, 2> rain_maps = {{ {0}, {0} }};
+    std::array<reshade::api::resource, 2> backup_cloud = {{ {0}, {0} }};
+    std::array<reshade::api::resource, 2> backup_rain = {{ {0}, {0} }};
+    reshade::api::format cloud_fmt = reshade::api::format::unknown;
+    reshade::api::format rain_fmt = reshade::api::format::unknown;
+} g_targets;
+
+reshade::api::resource g_upload_buf = {0};
+reshade::api::resource g_cb_readback = {0};
+reshade::api::device *g_upload_dev = nullptr;
+constexpr uint64_t kUploadCloudBytes = 256u * 256u * 32u * 4u;  // worst-case 8 MB slice offset
+constexpr uint64_t kUploadRainBytes = 256u * 256u * 16u;        // worst-case 1 MB
+constexpr uint64_t kUploadTotalBytes = kUploadCloudBytes + kUploadRainBytes;
+constexpr uint64_t kCbReadbackBytes = 1024u;
+
+bool g_cb_copy_pending = false;
+ULONGLONG g_cb_copy_ms = 0;
+bool g_logged_cb_transform = false;
+bool g_logged_cb_mode = false;
+bool g_logged_target = false;
+bool g_logged_wait_provider = false;
+bool g_backup_initialized = false;
+bool g_injected_active = false;
+bool g_gpu_upload_pending = false;
+ULONGLONG g_last_cb_read_ms = 0;
+CbBinding g_last_read_cb1{};
+CbBinding g_last_read_cb2{};
+CbTransform g_last_read_cb{};
+std::atomic<ULONGLONG> g_last_redirect_log_ms{0};
+thread_local bool tl_in_own_copy = false;
+
+// Background weather builder & double-buffered CPU staging (zero render-thread math)
+std::mutex g_transform_mutex;
+CbTransform g_cb_snap;
+std::atomic<uint64_t> g_cb_snap_seq{0};
+
+std::mutex g_staging_mutex;
+std::vector<uint8_t> g_staging_clouds;
+std::vector<uint8_t> g_staging_rain;
+reshade::api::format g_staging_cloud_fmt = reshade::api::format::unknown;
+reshade::api::format g_staging_rain_fmt = reshade::api::format::unknown;
+double g_staging_lat = NAN;
+double g_staging_lon = NAN;
+CbTransform g_staging_cb{};
+uint64_t g_staging_cb_seq = 0;
+std::atomic<uint64_t> g_staging_ready_seq{0};
+uint64_t g_uploaded_seq = 0;
+double g_uploaded_lat = NAN;
+double g_uploaded_lon = NAN;
+CbTransform g_uploaded_cb{};
+bool g_uploaded_has_rain = false;
+std::vector<uint8_t> g_sync_grid_table(cswx::kMaxGridTableBytes);
+std::vector<uint8_t> g_sync_clouds;
+std::vector<uint8_t> g_sync_rain;
+std::thread g_build_thread;
+
+bool is_cloud_pso(uint64_t handle)
+{
+    if (handle == 0 || !g_has_cloud_pso.load(std::memory_order_relaxed))
+        return false;
+    if (handle == g_fast_cloud_pso.load(std::memory_order_relaxed))
+        return true;
+    const std::lock_guard lock(g_pso_mutex);
+    return g_cloud_psos.find(handle) != g_cloud_psos.end();
+}
+
+void on_init_pipeline(reshade::api::device *, reshade::api::pipeline_layout, uint32_t count,
+                      const reshade::api::pipeline_subobject *subobjects, reshade::api::pipeline pso)
+{
+    static constexpr char kMarker[] = "ch_cloudDensity";
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        if (subobjects[i].type != reshade::api::pipeline_subobject_type::compute_shader || !subobjects[i].data)
+            continue;
+        const auto *sd = static_cast<const reshade::api::shader_desc *>(subobjects[i].data);
+        if (!sd->code || sd->code_size < sizeof(kMarker) - 1)
+            continue;
+        const auto *beg = static_cast<const char *>(sd->code);
+        const auto *end = beg + sd->code_size;
+        if (std::search(beg, end, kMarker, kMarker + sizeof(kMarker) - 1) != end)
+        {
+            const std::lock_guard lock(g_pso_mutex);
+            g_cloud_psos[pso.handle] = true;
+            if (g_fast_cloud_pso.load(std::memory_order_relaxed) == 0)
+                g_fast_cloud_pso.store(pso.handle, std::memory_order_relaxed);
+            g_has_cloud_pso.store(true, std::memory_order_relaxed);
+            log_msg("discovered ch_cloudDensity compute PSO (0x%llx, %zu bytes)",
+                    static_cast<unsigned long long>(pso.handle), sd->code_size);
+        }
+    }
+}
+
+void on_destroy_pipeline(reshade::api::device *, reshade::api::pipeline pso)
+{
+    if (!g_has_cloud_pso.load(std::memory_order_relaxed))
+        return;
+    const std::lock_guard lock(g_pso_mutex);
+    g_cloud_psos.erase(pso.handle);
+    if (g_fast_cloud_pso.load(std::memory_order_relaxed) == pso.handle)
+        g_fast_cloud_pso.store(g_cloud_psos.empty() ? 0 : g_cloud_psos.begin()->first, std::memory_order_relaxed);
+    if (g_cloud_psos.empty())
+        g_has_cloud_pso.store(false, std::memory_order_relaxed);
+}
+
+void on_init_device(reshade::api::device *dev)
+{
+    const std::lock_guard lock(g_gpu_mutex);
+    if (g_upload_buf.handle == 0)
+    {
+        reshade::api::resource_desc desc(kUploadTotalBytes, reshade::api::memory_heap::upload,
+                                         reshade::api::resource_usage::copy_source);
+        if (dev->create_resource(desc, nullptr, reshade::api::resource_usage::cpu_access, &g_upload_buf))
+        {
+            g_upload_dev = dev;
+            log_msg("created 9 MB GPU weather-map upload buffer");
+        }
+        else
+        {
+            log_msg("WARNING: failed to create GPU upload buffer");
+        }
+    }
+    if (g_cb_readback.handle == 0)
+    {
+        reshade::api::resource_desc rdesc(kCbReadbackBytes, reshade::api::memory_heap::readback,
+                                          reshade::api::resource_usage::copy_dest);
+        if (!dev->create_resource(rdesc, nullptr, reshade::api::resource_usage::copy_dest, &g_cb_readback))
+            log_msg("WARNING: failed to create CB readback buffer");
+    }
+}
+
+void on_destroy_device(reshade::api::device *dev)
+{
+    {
+        const std::lock_guard lock(g_pso_mutex);
+        g_cloud_psos.clear();
+        g_fast_cloud_pso.store(0, std::memory_order_relaxed);
+        g_has_cloud_pso.store(false, std::memory_order_relaxed);
+        g_active_cloud_cmd.store(0, std::memory_order_relaxed);
+    }
+    {
+        const std::lock_guard lock(g_cb_mutex);
+        g_cb_heap_slots.clear();
+        g_cmd_cb_table.clear();
+        for (auto &a : g_cb_heaps)
+            a.store(0, std::memory_order_relaxed);
+        g_cb_heap_count.store(0, std::memory_order_release);
+        g_cb_table_param = UINT32_MAX;
+        g_cb1_slot = UINT32_MAX;
+        g_cb2_slot = UINT32_MAX;
+        g_last_cb1 = {};
+        g_last_cb2 = {};
+        g_cb1_needs_barrier = false;
+        g_cb2_needs_barrier = false;
+        g_cb_copy_pending = false;
+    }
+    {
+        const std::lock_guard lock(g_transform_mutex);
+        g_cb_snap = {};
+    }
+    const std::lock_guard lock(g_gpu_mutex);
+    if (dev == g_upload_dev)
+    {
+        if (g_upload_buf.handle != 0)
+            dev->destroy_resource(g_upload_buf);
+        if (g_cb_readback.handle != 0)
+            dev->destroy_resource(g_cb_readback);
+        for (auto &b : g_targets.backup_cloud)
+            if (b.handle != 0)
+                dev->destroy_resource(b);
+        for (auto &b : g_targets.backup_rain)
+            if (b.handle != 0)
+                dev->destroy_resource(b);
+        g_upload_buf = {0};
+        g_cb_readback = {0};
+        g_upload_dev = nullptr;
+    }
+    g_capture_done.store(false, std::memory_order_relaxed);
+    update_tracking_cb();
+    g_targets = {};
+    g_uploaded_seq = 0;
+    g_uploaded_lat = NAN;
+    g_uploaded_lon = NAN;
+    g_uploaded_cb = {};
+    g_uploaded_has_rain = false;
+    g_backup_initialized = false;
+    g_injected_active = false;
+    g_gpu_upload_pending = false;
+    g_last_cb_read_ms = 0;
+    g_last_read_cb1 = {};
+    g_last_read_cb2 = {};
+    g_last_read_cb = {};
+    g_redirect_backups.store(false, std::memory_order_relaxed);
+    g_logged_cb_transform = false;
+    g_logged_cb_mode = false;
+    g_logged_target = false;
+    g_logged_wait_provider = false;
+    g_cb_lat.store(NAN, std::memory_order_relaxed);
+    g_cb_lon.store(NAN, std::memory_order_relaxed);
+    {
+        const std::lock_guard st_lock(g_staging_mutex);
+        g_staging_cb = {};
+        g_staging_cb_seq = 0;
+        g_staging_lat = NAN;
+        g_staging_lon = NAN;
+        g_staging_ready_seq.store(0, std::memory_order_relaxed);
+    }
+    g_view_to_res.clear();
+    g_res_descs.clear();
+    g_heap_slots.clear();
+    g_cmd_states.clear();
+    g_hook_active.store(false, std::memory_order_relaxed);
+}
+
+void on_destroy_resource(reshade::api::device *dev, reshade::api::resource res)
+{
+    if (res.handle == 0 || !g_capture_done.load(std::memory_order_relaxed))
+        return;
+    if (res.handle == g_targets.cloud_maps[0].handle || res.handle == g_targets.cloud_maps[1].handle ||
+        res.handle == g_targets.rain_maps[0].handle || res.handle == g_targets.rain_maps[1].handle)
+    {
+        g_capture_done.store(false, std::memory_order_relaxed);
+        g_hook_active.store(false, std::memory_order_relaxed);
+        update_tracking_cb();
+        const std::lock_guard lock(g_gpu_mutex);
+        if (dev == g_upload_dev)
+        {
+            for (auto &b : g_targets.backup_cloud)
+                if (b.handle != 0)
+                    dev->destroy_resource(b);
+            for (auto &b : g_targets.backup_rain)
+                if (b.handle != 0)
+                    dev->destroy_resource(b);
+        }
+        g_targets = {};
+        g_uploaded_seq = 0;
+        g_uploaded_lat = NAN;
+        g_uploaded_lon = NAN;
+        g_uploaded_cb = {};
+        g_backup_initialized = false;
+        g_injected_active = false;
+        g_gpu_upload_pending = false;
+        g_last_cb_read_ms = 0;
+        g_last_read_cb1 = {};
+        g_last_read_cb2 = {};
+        g_last_read_cb = {};
+        g_redirect_backups.store(false, std::memory_order_relaxed);
+        g_logged_cb_transform = false;
+        g_logged_target = false;
+        g_logged_wait_provider = false;
+        log_msg("intent [rearm]: weather-map resource destroyed, re-arming capture");
+    }
+}
+
+reshade::api::resource find_backup_for_target(uint64_t handle)
+{
+    if (handle == 0)
+        return {0};
+    for (size_t i = 0; i < 2; ++i)
+    {
+        if (g_targets.cloud_maps[i].handle == handle)
+            return g_targets.backup_cloud[i];
+        if (g_targets.rain_maps[i].handle == handle)
+            return g_targets.backup_rain[i];
+    }
+    return {0};
+}
+
+void log_backup_redirect(const char *op)
+{
+    const ULONGLONG now_ms = GetTickCount64();
+    ULONGLONG prev = g_last_redirect_log_ms.load(std::memory_order_relaxed);
+    if ((prev == 0 || now_ms - prev >= 10000ULL) &&
+        g_last_redirect_log_ms.compare_exchange_weak(prev, now_ms, std::memory_order_relaxed))
+    {
+        log_msg("intent [backup-redirect]: intercepted MSFS %s -> GPU backup (keeping ClearStream active)", op);
+    }
+}
+
+bool on_copy_buffer_to_texture(reshade::api::command_list *cmd, reshade::api::resource source, uint64_t source_offset,
+                               uint32_t row_length, uint32_t slice_height, reshade::api::resource dest,
+                               uint32_t dest_subresource, const reshade::api::subresource_box *dest_box)
+{
+    if (tl_in_own_copy || !g_redirect_backups.load(std::memory_order_relaxed))
+        return false;
+    const reshade::api::resource backup = find_backup_for_target(dest.handle);
+    if (backup.handle == 0)
+        return false;
+    log_backup_redirect("buffer->texture update");
+    tl_in_own_copy = true;
+    cmd->copy_buffer_to_texture(source, source_offset, row_length, slice_height, backup, dest_subresource, dest_box);
+    tl_in_own_copy = false;
+    return true;
+}
+
+bool on_copy_texture_region(reshade::api::command_list *cmd, reshade::api::resource source, uint32_t source_subresource,
+                            const reshade::api::subresource_box *source_box, reshade::api::resource dest,
+                            uint32_t dest_subresource, const reshade::api::subresource_box *dest_box,
+                            reshade::api::filter_mode filter)
+{
+    if (tl_in_own_copy || !g_redirect_backups.load(std::memory_order_relaxed))
+        return false;
+    const reshade::api::resource backup_dst = find_backup_for_target(dest.handle);
+    if (backup_dst.handle == 0)
+        return false;
+    log_backup_redirect("texture->texture copy");
+    const reshade::api::resource backup_src = find_backup_for_target(source.handle);
+    const reshade::api::resource actual_src = (backup_src.handle != 0) ? backup_src : source;
+    tl_in_own_copy = true;
+    if (backup_src.handle != 0)
+        cmd->barrier(backup_src, reshade::api::resource_usage::copy_dest, reshade::api::resource_usage::copy_source);
+    cmd->copy_texture_region(actual_src, source_subresource, source_box, backup_dst, dest_subresource, dest_box, filter);
+    if (backup_src.handle != 0)
+        cmd->barrier(backup_src, reshade::api::resource_usage::copy_source, reshade::api::resource_usage::copy_dest);
+    tl_in_own_copy = false;
+    return true;
+}
+
+bool on_copy_resource(reshade::api::command_list *cmd, reshade::api::resource source, reshade::api::resource dest)
+{
+    if (tl_in_own_copy || !g_redirect_backups.load(std::memory_order_relaxed))
+        return false;
+    const reshade::api::resource backup_dst = find_backup_for_target(dest.handle);
+    if (backup_dst.handle == 0)
+        return false;
+    log_backup_redirect("resource copy");
+    const reshade::api::resource backup_src = find_backup_for_target(source.handle);
+    const reshade::api::resource actual_src = (backup_src.handle != 0) ? backup_src : source;
+    tl_in_own_copy = true;
+    if (backup_src.handle != 0)
+        cmd->barrier(backup_src, reshade::api::resource_usage::copy_dest, reshade::api::resource_usage::copy_source);
+    cmd->copy_resource(actual_src, backup_dst);
+    if (backup_src.handle != 0)
+        cmd->barrier(backup_src, reshade::api::resource_usage::copy_source, reshade::api::resource_usage::copy_dest);
+    tl_in_own_copy = false;
+    return true;
+}
+
+bool is_weather_candidate_desc(const reshade::api::resource_desc &desc)
+{
+    if (desc.type == reshade::api::resource_type::texture_3d)
+        return desc.texture.width == 256 && desc.texture.height == 256 && desc.texture.depth_or_layers == 32;
+    if (desc.type == reshade::api::resource_type::texture_2d)
+        return desc.texture.width == 256 && desc.texture.height == 256 &&
+               (desc.texture.format == reshade::api::format::r16_float ||
+                desc.texture.format == reshade::api::format::r32_float);
+    return false;
+}
+
+void on_init_resource_view(reshade::api::device *dev, reshade::api::resource res, reshade::api::resource_usage,
+                           const reshade::api::resource_view_desc &, reshade::api::resource_view view)
+{
+    if (g_capture_done.load(std::memory_order_relaxed) || res.handle == 0 || view.handle == 0)
+        return;
+    const auto desc = dev->get_resource_desc(res);
+    if (!is_weather_candidate_desc(desc))
+        return;
+    const std::lock_guard lock(g_gpu_mutex);
+    g_view_to_res[view.handle] = res.handle;
+    g_res_descs[res.handle] = desc;
+}
+
+void on_destroy_resource_view(reshade::api::device *, reshade::api::resource_view view)
+{
+    if (g_capture_done.load(std::memory_order_relaxed))
+        return;
+    const std::lock_guard lock(g_gpu_mutex);
+    g_view_to_res.erase(view.handle);
+}
+
+void write_descriptor_entry(reshade::api::descriptor_type type, const void *raw_desc, uint32_t idx, DescriptorEntry &out)
+{
+    out.type = type;
+    if (is_cb_descriptor(type))
+    {
+        const auto &br = static_cast<const reshade::api::buffer_range *>(raw_desc)[idx];
+        out.view_or_buf = br.buffer.handle;
+        out.buf_offset = br.offset;
+        out.buf_size = br.size;
+    }
+    else if (type == reshade::api::descriptor_type::shader_resource_view ||
+             type == reshade::api::descriptor_type::unordered_access_view)
+    {
+        out.view_or_buf = static_cast<const reshade::api::resource_view *>(raw_desc)[idx].handle;
+    }
+    else if (type == reshade::api::descriptor_type::sampler_with_resource_view)
+    {
+        out.view_or_buf = static_cast<const reshade::api::sampler_with_resource_view *>(raw_desc)[idx].view.handle;
+    }
+    else
+    {
+        out.view_or_buf = 0;
+    }
+}
+
+bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, const reshade::api::descriptor_table_update *updates)
+{
+    const bool captured = g_capture_done.load(std::memory_order_relaxed);
+    if (captured)
+    {
+        bool any_cb = false;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            if (is_cb_descriptor(updates[i].type))
+            {
+                any_cb = true;
+                break;
+            }
+        }
+        if (!any_cb)
+            return false;
+    }
+
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const auto &u = updates[i];
+        const bool is_cb = is_cb_descriptor(u.type);
+        if (captured && !is_cb)
+            continue;
+
+        reshade::api::descriptor_heap heap = {0};
+        uint32_t base_off = 0;
+        dev->get_descriptor_heap_offset(u.table, u.binding, u.array_offset, &heap, &base_off);
+
+        if (is_cb)
+        {
+            const auto *br = static_cast<const reshade::api::buffer_range *>(u.descriptors);
+            const std::lock_guard lock(g_cb_mutex);
+            register_cb_heap_locked(heap.handle);
+            CbHeapTable &tbl = g_cb_heap_slots[heap.handle];
+            for (uint32_t k = 0; k < u.count; ++k)
+            {
+                if (br[k].buffer.handle != 0)
+                    tbl.set(base_off + k, { br[k].buffer.handle, br[k].offset, br[k].size });
+            }
+        }
+        if (!captured)
+        {
+            const std::lock_guard lock(g_gpu_mutex);
+            auto &slots = g_heap_slots[heap.handle];
+            for (uint32_t k = 0; k < u.count; ++k)
+            {
+                DescriptorEntry e{};
+                write_descriptor_entry(u.type, u.descriptors, k, e);
+                if (is_cb || (e.view_or_buf != 0 && g_view_to_res.find(e.view_or_buf) != g_view_to_res.end()))
+                    slots[base_off + k] = e;
+            }
+        }
+    }
+    return false;
+}
+
+bool on_copy_descriptor_tables(reshade::api::device *dev, uint32_t count, const reshade::api::descriptor_table_copy *copies)
+{
+    const bool captured = g_capture_done.load(std::memory_order_relaxed);
+    if (captured && (!g_tracking_cb.load(std::memory_order_relaxed) || g_cb_heap_count.load(std::memory_order_relaxed) == 0))
+        return false;
+
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const auto &c = copies[i];
+        if (c.count == 0)
+            continue;
+        reshade::api::descriptor_heap src_h = {0}, dst_h = {0};
+        uint32_t src_off = 0, dst_off = 0;
+        dev->get_descriptor_heap_offset(c.source_table, c.source_binding, c.source_array_offset, &src_h, &src_off);
+
+        const bool src_is_cb = is_known_cb_heap(src_h.handle);
+        if (captured && !src_is_cb)
+            continue;
+
+        dev->get_descriptor_heap_offset(c.dest_table, c.dest_binding, c.dest_array_offset, &dst_h, &dst_off);
+        if (src_is_cb && !(src_h.handle == dst_h.handle && src_off == dst_off))
+        {
+            const std::lock_guard lock(g_cb_mutex);
+            const auto sit = g_cb_heap_slots.find(src_h.handle);
+            if (sit != g_cb_heap_slots.end())
+            {
+                const CbHeapTable &src_tbl = sit->second;
+                CbHeapTable *dst_tbl = nullptr;
+                bool copied_cb = false;
+
+                auto copy_cb_slots = [&](auto &&emit) {
+                    const uint32_t start = src_off;
+                    const uint32_t end = src_off + c.count;
+                    uint32_t pos = start;
+                    while (pos < end)
+                    {
+                        const uint32_t pi = pos >> 10;
+                        if (pi >= src_tbl.pages.size())
+                            break;
+                        const CbHeapPage *pg = src_tbl.pages[pi].get();
+                        const uint32_t page_end = std::min(end, (pi + 1u) << 10);
+                        if (!pg)
+                        {
+                            pos = page_end;
+                            continue;
+                        }
+                        const uint32_t w = (pos & 1023u) >> 6;
+                        const uint32_t bit_lo = pos & 63u;
+                        const uint32_t word_end = std::min(page_end, (pos & ~63u) + 64u);
+                        const uint32_t nbits = word_end - pos;
+                        const uint64_t mask = (nbits >= 64u) ? (~0ULL << bit_lo) : (((1ULL << nbits) - 1ULL) << bit_lo);
+                        uint64_t active = pg->present[w] & mask;
+                        while (active != 0)
+                        {
+                            const uint32_t b = static_cast<uint32_t>(std::countr_zero(active));
+                            const uint32_t si = (w << 6) + b;
+                            const uint32_t rel = ((pi << 10) + si) - start;
+                            emit(dst_off + rel, pg->slots[si]);
+                            copied_cb = true;
+                            active &= (active - 1ULL);
+                        }
+                        pos = word_end;
+                    }
+                };
+
+                if (src_h.handle != dst_h.handle)
+                {
+                    copy_cb_slots([&](uint32_t dslot, const CbBinding &b) {
+                        if (!dst_tbl)
+                            dst_tbl = &g_cb_heap_slots[dst_h.handle];
+                        dst_tbl->set(dslot, b);
+                    });
+                }
+                else
+                {
+                    struct PendingCb
+                    {
+                        uint32_t dslot;
+                        CbBinding b;
+                    };
+                    std::vector<PendingCb> tmp;
+                    copy_cb_slots([&](uint32_t dslot, const CbBinding &b) { tmp.push_back({ dslot, b }); });
+                    if (!tmp.empty())
+                    {
+                        CbHeapTable &self_tbl = g_cb_heap_slots[dst_h.handle];
+                        for (const auto &p : tmp)
+                            self_tbl.set(p.dslot, p.b);
+                    }
+                }
+                if (copied_cb)
+                    register_cb_heap_locked(dst_h.handle);
+            }
+        }
+        if (!captured)
+        {
+            const std::lock_guard lock(g_gpu_mutex);
+            const auto sit = g_heap_slots.find(src_h.handle);
+            if (sit == g_heap_slots.end() || sit->second.empty())
+                continue;
+            auto &dst_slots = g_heap_slots[dst_h.handle];
+            for (uint32_t k = 0; k < c.count; ++k)
+            {
+                const auto eit = sit->second.find(src_off + k);
+                if (eit != sit->second.end())
+                    dst_slots[dst_off + k] = eit->second;
+            }
+        }
+    }
+    return false;
+}
+
+void on_bind_pipeline(reshade::api::command_list *cmd, reshade::api::pipeline_stage stages, reshade::api::pipeline pso)
+{
+    if ((stages & reshade::api::pipeline_stage::compute_shader) != reshade::api::pipeline_stage::compute_shader ||
+        !g_has_cloud_pso.load(std::memory_order_relaxed))
+        return;
+    if (!g_session_active.load(std::memory_order_relaxed))
+    {
+        tl_cloud_cmd = 0;
+        return;
+    }
+    const uint64_t native = cmd->get_native();
+    if (is_cloud_pso(pso.handle))
+    {
+        tl_cloud_cmd = native;
+        g_active_cloud_cmd.store(native, std::memory_order_relaxed);
+    }
+    else
+    {
+        if (tl_cloud_cmd == native)
+            tl_cloud_cmd = 0;
+        if (g_active_cloud_cmd.load(std::memory_order_relaxed) == native)
+            g_active_cloud_cmd.store(0, std::memory_order_relaxed);
+    }
+}
+
+void on_bind_descriptor_tables(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
+                               reshade::api::pipeline_layout layout, uint32_t first, uint32_t count,
+                               const reshade::api::descriptor_table *tables, uint32_t, const uint32_t *)
+{
+    if ((stages & reshade::api::shader_stage::compute) != reshade::api::shader_stage::compute)
+        return;
+    if (!g_capture_done.load(std::memory_order_relaxed))
+    {
+        if (!g_session_active.load(std::memory_order_relaxed))
+            return;
+        reshade::api::device *dev = cmd->get_device();
+        const std::lock_guard lock(g_gpu_mutex);
+        CmdState &cs = g_cmd_states[cmd->get_native()];
+        cs.compute_layout = layout;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            reshade::api::descriptor_heap heap = {0};
+            uint32_t off = 0;
+            if (tables[i].handle != 0)
+                dev->get_descriptor_heap_offset(tables[i], 0, 0, &heap, &off);
+            cs.tables[first + i] = { heap.handle, off, 64 };
+        }
+        return;
+    }
+
+    if (!g_tracking_cb.load(std::memory_order_relaxed))
+        return;
+
+    const uint32_t cb_param = g_cb_table_param;
+    if (cb_param >= first && cb_param < first + count)
+    {
+        const uint32_t idx = cb_param - first;
+        reshade::api::descriptor_heap heap = {0};
+        uint32_t off = 0;
+        if (tables[idx].handle != 0)
+            cmd->get_device()->get_descriptor_heap_offset(tables[idx], 0, 0, &heap, &off);
+        const uint64_t cmd_native = cmd->get_native();
+        for (auto &e : tl_cmd_cb)
+        {
+            if (e.cmd == cmd_native)
+            {
+                e.table = { heap.handle, off, 16 };
+                return;
+            }
+        }
+        tl_cmd_cb[tl_cmd_cb_next++ & 3u] = { cmd_native, { heap.handle, off, 16 } };
+    }
+}
+
+void on_push_descriptors(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
+                         reshade::api::pipeline_layout layout, uint32_t param,
+                         const reshade::api::descriptor_table_update &u)
+{
+    if (g_capture_done.load(std::memory_order_relaxed) ||
+        (stages & reshade::api::shader_stage::compute) != reshade::api::shader_stage::compute)
+        return;
+    const std::lock_guard lock(g_gpu_mutex);
+    CmdState &cs = g_cmd_states[cmd->get_native()];
+    cs.compute_layout = layout;
+    auto &vec = cs.pushed[param];
+    if (vec.size() < u.binding + u.count)
+        vec.resize(u.binding + u.count);
+    for (uint32_t k = 0; k < u.count; ++k)
+        write_descriptor_entry(u.type, u.descriptors, k, vec[u.binding + k]);
+}
+
+inline float hash2d_01(int64_t ix, int64_t iy)
+{
+    uint32_t h = static_cast<uint32_t>(ix) * 374761393u + static_cast<uint32_t>(iy) * 668265263u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    h ^= (h >> 16u);
+    return static_cast<float>(h & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+}
+
+inline float value_noise_2d(double x, double y)
+{
+    const int64_t ix = static_cast<int64_t>(std::floor(x));
+    const int64_t iy = static_cast<int64_t>(std::floor(y));
+    const float fx = static_cast<float>(x - static_cast<double>(ix));
+    const float fy = static_cast<float>(y - static_cast<double>(iy));
+    const float ux = fx * fx * fx * (fx * (fx * 6.0f - 15.0f) + 10.0f);
+    const float uy = fy * fy * fy * (fy * (fy * 6.0f - 15.0f) + 10.0f);
+    const float a = hash2d_01(ix, iy);
+    const float b = hash2d_01(ix + 1, iy);
+    const float c = hash2d_01(ix, iy + 1);
+    const float d = hash2d_01(ix + 1, iy + 1);
+    const float v0 = a + ux * (b - a);
+    const float v1 = c + ux * (d - c);
+    return v0 + uy * (v1 - v0);
+}
+
+inline float c_to_sky_fraction(float c)
+{
+    if (c <= 0.0f)
+        return 0.0f;
+    if (c <= 0.21f)
+        return 0.10f + 0.10f * (c / 0.21f);
+    if (c <= 0.38f)
+        return 0.20f + 0.25f * ((c - 0.21f) / 0.17f);
+    if (c <= 0.58f)
+        return 0.45f + 0.30f * ((c - 0.38f) / 0.20f);
+    return std::min(1.0f, 0.75f + 0.25f * ((c - 0.58f) / 0.42f));
+}
+
+// Sample our N x N x 32 float weather grid at (lat_deg, lon_deg) and synthesize world-locked mesoscale
+// cloud cluster structure so MSFS renders coherent decks, bands, and gaps rather than uniform popcorn.
+void sample_grid(const uint8_t *table, double lat_deg, double lon_deg, float scatter, float cell_blend, float grid_smooth,
+                 float *out_31_c, float &out_rain_mmh)
+{
+    uint32_t hdr[4];
+    float p0[4], p1[4];
+    std::memcpy(hdr, table + 0, 16);
+    std::memcpy(p0, table + 16, 16);
+    std::memcpy(p1, table + 32, 16);
+    const int gn = static_cast<int>(hdr[1]);
+    if (hdr[0] != cswx::kGridMagic || gn < 2 || gn > cswx::kMaxGridN)
+    {
+        std::memset(out_31_c, 0, 31 * sizeof(float));
+        out_rain_mmh = 0.0f;
+        return;
+    }
+    const float clon = p0[0], clat = p0[1], half_g = p0[2], inv_step = p0[3], n_lon = p1[2];
+    const float wgx0 = static_cast<float>(lon_deg) * inv_step;
+    const float wgy = static_cast<float>(lat_deg) * inv_step;
+    float dx = wgx0 - clon;
+    if (dx > 0.5f * n_lon)
+        dx -= n_lon;
+    if (dx < -0.5f * n_lon)
+        dx += n_lon;
+    const float dy = wgy - clat;
+    const float gx0 = half_g + dx;
+    const float gy0 = half_g + dy;
+    const float wgx = clon + dx;
+
+    const float eff_blend = cell_blend * (1.0f - grid_smooth);
+    const float wm = eff_blend * 0.32f;
+    const float gxw = gx0 + wm * std::sin(wgy * 2.7f + wgx);
+    const float gyw = gy0 + wm * std::cos(wgx * 2.9f + wgy);
+    const float gx = std::clamp(gxw, 0.0f, static_cast<float>(gn - 1));
+    const float gy = std::clamp(gyw, 0.0f, static_cast<float>(gn - 1));
+
+    const int ix0 = std::min(static_cast<int>(gx), gn - 1);
+    const int iy0 = std::min(static_cast<int>(gy), gn - 1);
+    const int ix1 = std::min(ix0 + 1, gn - 1);
+    const int iy1 = std::min(iy0 + 1, gn - 1);
+    const float fxl = gx - static_cast<float>(ix0);
+    const float fyl = gy - static_cast<float>(iy0);
+    const float fx = fxl + eff_blend * (fxl * fxl * (3.0f - 2.0f * fxl) - fxl);
+    const float fy = fyl + eff_blend * (fyl * fyl * (3.0f - 2.0f * fyl) - fyl);
+
+    const float *cells = reinterpret_cast<const float *>(table + 64);
+    const float *c00 = cells + (iy0 * gn + ix0) * cswx::kGridCellFloats;
+    const float *c10 = cells + (iy0 * gn + ix1) * cswx::kGridCellFloats;
+    const float *c01 = cells + (iy1 * gn + ix0) * cswx::kGridCellFloats;
+    const float *c11 = cells + (iy1 * gn + ix1) * cswx::kGridCellFloats;
+
+    // World-locked 3-octave mesoscale structure in km (~48 km frontal bands, ~20 km decks, ~9 km convective cells).
+    // Uses cos(lat) at local column latitude and wrapped lon so patterns never crawl as the camera moves.
+    const double cos_l = std::max(0.2, std::cos(lat_deg / kRadToDeg));
+    const double km_n = lat_deg * 111.12;
+    const double km_e = lon_deg * 111.12 * cos_l;
+    const float n1 = value_noise_2d(km_e * (1.0 / 48.0), km_n * (1.0 / 48.0));
+    const float n2 = value_noise_2d((0.8 * km_e - 0.6 * km_n) * (1.0 / 20.0) + 17.3,
+                                    (0.6 * km_e + 0.8 * km_n) * (1.0 / 20.0) + 31.7);
+    const float n3 = value_noise_2d((0.6 * km_e + 0.8 * km_n) * (1.0 / 9.0) + 53.1,
+                                    (-0.8 * km_e + 0.6 * km_n) * (1.0 / 9.0) + 11.9);
+
+    const float sc = std::clamp(scatter, 0.0f, 1.0f);
+    const float w1 = 0.65f * (1.0f - sc) + 0.15f * sc;
+    const float w2 = 0.25f * (1.0f - sc) + 0.35f * sc;
+    const float w3 = 0.10f * (1.0f - sc) + 0.50f * sc;
+    const float w_sum = w1 + w2 + w3;
+    const float raw = (w1 * n1 + w2 * n2 + w3 * n3) / w_sum;
+    const float w_std = std::sqrt(w1 * w1 + w2 * w2 + w3 * w3) / w_sum;
+    const float meso = std::clamp((raw - 0.5f) / (0.68f * w_std) + 0.5f, 0.0f, 1.0f);
+
+    const float r0 = c00[31] + fx * (c10[31] - c00[31]);
+    const float r1 = c01[31] + fx * (c11[31] - c01[31]);
+    const float rb0 = r0 + fy * (r1 - r0);
+    const float rb = std::min(rb0 + 0.025f * rb0 * rb0, 150.0f);
+    out_rain_mmh = rb * (0.65f + 0.85f * meso);
+    const float rain_boost = std::min(out_rain_mmh * 0.008f, 0.06f);
+
+    for (int k = 0; k < 31; ++k)
+    {
+        const float v0 = c00[k] + fx * (c10[k] - c00[k]);
+        const float v1 = c01[k] + fx * (c11[k] - c01[k]);
+        const float vb = v0 + fy * (v1 - v0);
+        if (vb <= 0.015f)
+        {
+            out_31_c[k] = 0.0f;
+            continue;
+        }
+        const float f_sky = c_to_sky_fraction(vb);
+        if (f_sky >= 0.92f)
+        {
+            out_31_c[k] = std::clamp(vb + 0.04f * (meso - 0.35f) + rain_boost, 0.90f, 1.0f);
+            continue;
+        }
+        // Threshold by sky cover fraction so broken/scattered clouds form coherent decks & bands with clean gaps
+        const float thresh = 1.0f - f_sky;
+        const float t = std::clamp((meso - thresh + 0.06f) / 0.22f, 0.0f, 1.0f);
+        if (t <= 0.0f)
+        {
+            out_31_c[k] = 0.0f;
+            continue;
+        }
+        const float ts = t * t * (3.0f - 2.0f * t);
+        const float core_min = 0.45f + 0.30f * f_sky;
+        const float core_max = std::clamp(0.86f + 0.11f * f_sky, 0.86f, 0.97f);
+        const float cv = core_min + (core_max - core_min) * ts + rain_boost;
+        out_31_c[k] = std::min(cv, 0.99f);
+    }
+}
+
+inline uint16_t float_to_f16(float f)
+{
+    if (!(f > 0.0f))
+        return 0;
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    const int32_t exp = static_cast<int32_t>((u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = u & 0x7FFFFFu;
+    if (exp <= 0)
+    {
+        if (exp < -10)
+            return static_cast<uint16_t>(sign);
+        mant = (mant | 0x800000u) >> (1 - exp);
+        return static_cast<uint16_t>(sign + ((mant + 0x1000u) >> 13));
+    }
+    if (exp >= 31)
+        return static_cast<uint16_t>(sign | 0x7BFFu);
+    return static_cast<uint16_t>(sign | ((static_cast<uint32_t>(exp) << 10) + ((mant + 0x1000u) >> 13)));
+}
+
+inline void pack_texel(reshade::api::format fmt, float val_r, uint8_t *dst)
+{
+    if (fmt == reshade::api::format::r8_unorm)
+    {
+        dst[0] = static_cast<uint8_t>(std::clamp(val_r * 255.0f + 0.5f, 0.0f, 255.0f));
+    }
+    else if (fmt == reshade::api::format::r16_float)
+    {
+        const uint16_t h = float_to_f16(val_r);
+        std::memcpy(dst, &h, 2);
+    }
+    else if (fmt == reshade::api::format::r8g8b8a8_unorm || fmt == reshade::api::format::b8g8r8a8_unorm)
+    {
+        const uint8_t b = static_cast<uint8_t>(std::clamp(val_r * 255.0f + 0.5f, 0.0f, 255.0f));
+        dst[0] = b;
+        dst[1] = b;
+        dst[2] = b;
+        dst[3] = 255;
+    }
+    else if (fmt == reshade::api::format::r32_float)
+    {
+        std::memcpy(dst, &val_r, 4);
+    }
+    else if (fmt == reshade::api::format::r32g32b32a32_float)
+    {
+        float rgba[4] = { val_r, val_r, val_r, 1.0f };
+        std::memcpy(dst, rgba, 16);
+    }
+}
+
+size_t format_bpp(reshade::api::format fmt)
+{
+    if (fmt == reshade::api::format::r8_unorm)
+        return 1;
+    if (fmt == reshade::api::format::r16_float)
+        return 2;
+    if (fmt == reshade::api::format::r8g8b8a8_unorm || fmt == reshade::api::format::b8g8r8a8_unorm ||
+        fmt == reshade::api::format::r32_float)
+        return 4;
+    if (fmt == reshade::api::format::r32g32b32a32_float)
+        return 16;
+    return 0;
+}
+
+bool decode_cb_center(const CbTransform &cb, double &out_lat, double &out_lon)
+{
+    if (!cb.valid)
+        return false;
+    const double Y = -static_cast<double>(cb.g117[1]);
+    const double px0 = static_cast<double>(cb.g110[1]) * Y + cb.g110[3];
+    const double py0 = static_cast<double>(cb.g111[1]) * Y + cb.g111[3];
+    const double pz0 = static_cast<double>(cb.g112[1]) * Y + cb.g112[3];
+    const double n0 = std::sqrt(px0 * px0 + py0 * py0 + pz0 * pz0);
+    if (!std::isfinite(n0) || !(n0 > 0.1))
+        return false;
+    out_lat = std::asin(std::clamp(pz0 / n0, -1.0, 1.0)) * kRadToDeg;
+    out_lon = std::atan2(py0, px0) * kRadToDeg;
+    return std::isfinite(out_lat) && std::isfinite(out_lon);
+}
+
+void compute_uv_cam(const CbTransform &cb, double &out_u_frac, double &out_v_frac)
+{
+    const double Y = -static_cast<double>(cb.g117[1]);
+    const double u_cam = static_cast<double>(cb.p0[1]) * Y + static_cast<double>(cb.p0[3]);
+    const double v_cam = static_cast<double>(cb.p2[1]) * Y + static_cast<double>(cb.p2[3]);
+    out_u_frac = u_cam - std::floor(u_cam);
+    out_v_frac = v_cam - std::floor(v_cam);
+}
+
+double wrap_unit_delta(double a, double b)
+{
+    double d = a - b;
+    if (d > 0.5)
+        d -= 1.0;
+    else if (d < -0.5)
+        d += 1.0;
+    return std::abs(d);
+}
+
+const char *detect_transform_divergence(const CbTransform &cur, const CbTransform &ref, double cur_lat, double cur_lon,
+                                        double ref_lat, double ref_lon, double u_tol = 0.05, double deg_tol = 0.35)
+{
+    if (!ref.valid || !std::isfinite(ref_lat) || !std::isfinite(ref_lon))
+        return "init";
+    if (!cur.valid || !std::isfinite(cur_lat) || !std::isfinite(cur_lon))
+        return nullptr;
+    if (std::abs(cur_lat - ref_lat) >= deg_tol || std::abs(cur_lon - ref_lon) >= deg_tol)
+        return "geo-jump";
+    if (std::abs(cur.p0[0] - ref.p0[0]) > 5e-8f || std::abs(cur.p0[2] - ref.p0[2]) > 5e-8f ||
+        std::abs(cur.p2[0] - ref.p2[0]) > 5e-8f || std::abs(cur.p2[2] - ref.p2[2]) > 5e-8f)
+        return "origin-rebase";
+    double cu = 0.0, cv = 0.0, ru = 0.0, rv = 0.0;
+    compute_uv_cam(cur, cu, cv);
+    compute_uv_cam(ref, ru, rv);
+    if (wrap_unit_delta(cu, ru) >= u_tol || wrap_unit_delta(cv, rv) >= u_tol)
+        return "uv-shift";
+    return nullptr;
+}
+
+bool generate_weather_staging(const cswx::WeatherSettings &s, const CbTransform &cb, reshade::api::format cloud_fmt,
+                              reshade::api::format rain_fmt, double &out_lat, double &out_lon,
+                              std::vector<uint8_t> &grid_table, std::vector<uint8_t> &clouds_out,
+                              std::vector<uint8_t> &rain_out)
+{
+    const size_t c_bpp = format_bpp(cloud_fmt);
+    const size_t r_bpp = format_bpp(rain_fmt);
+    if (c_bpp == 0 || !decode_cb_center(cb, out_lat, out_lon))
+        return false;
+
+    bool grid_ready = false;
+    if (s.provider == cswx::Provider::DwdIcon)
+        grid_ready = dwd_icon::fill_grid_table(out_lat, out_lon, grid_table.data());
+    else
+        grid_ready = noaa_gfs::fill_grid_table(out_lat, out_lon, grid_table.data());
+    if (!grid_ready)
+        return false;
+
+    uint32_t gn_hdr[4] = {};
+    std::memcpy(gn_hdr, grid_table.data(), 16);
+    g_active_grid_n.store(gn_hdr[1], std::memory_order_relaxed);
+
+    clouds_out.assign(static_cast<size_t>(256u) * 256u * 32u * c_bpp, 0);
+    if (r_bpp > 0)
+        rain_out.assign(static_cast<size_t>(256u) * 256u * r_bpp, 0);
+    else
+        rain_out.clear();
+
+    const double Y = -static_cast<double>(cb.g117[1]);
+    double u_cam_frac = 0.0, v_cam_frac = 0.0;
+    compute_uv_cam(cb, u_cam_frac, v_cam_frac);
+    const double det = static_cast<double>(cb.p0[0]) * cb.p2[2] - static_cast<double>(cb.p0[2]) * cb.p2[0];
+    const double norm_prod =
+        std::hypot(static_cast<double>(cb.p0[0]), static_cast<double>(cb.p0[2])) *
+        std::hypot(static_cast<double>(cb.p2[0]), static_cast<double>(cb.p2[2]));
+    const bool have_2x2 = (norm_prod > 1e-20) && (std::abs(det) > 1e-4 * norm_prod);
+    const double cos_lat = std::max(0.1, std::cos(out_lat / kRadToDeg));
+
+    if (!g_logged_cb_transform)
+    {
+        g_logged_cb_transform = true;
+        log_msg("live transform decoded: cb=(%.3f,%.3f) u_cam=%.4f v_cam=%.4f Y=%.0f det=%.3e have_2x2=%d "
+                "P0=(%.3e,%.3e,%.3e,%.3f) P2=(%.3e,%.3e,%.3e,%.3f)",
+                out_lat, out_lon, u_cam_frac, v_cam_frac, Y, det, have_2x2 ? 1 : 0, cb.p0[0], cb.p0[1], cb.p0[2],
+                cb.p0[3], cb.p2[0], cb.p2[1], cb.p2[2], cb.p2[3]);
+    }
+
+    float slice_c[31];
+    for (int y = 0; y < 256; ++y)
+    {
+        const double vf = (static_cast<double>(y) + 0.5) / 256.0;
+        double dv = vf - v_cam_frac;
+        if (dv > 0.5)
+            dv -= 1.0;
+        if (dv < -0.5)
+            dv += 1.0;
+
+        for (int x = 0; x < 256; ++x)
+        {
+            const double uf = (static_cast<double>(x) + 0.5) / 256.0;
+            double du = uf - u_cam_frac;
+            if (du > 0.5)
+                du -= 1.0;
+            if (du < -0.5)
+                du += 1.0;
+
+            double pt_lat = out_lat;
+            double pt_lon = out_lon;
+            if (have_2x2)
+            {
+                const double wx = (du * cb.p2[2] - dv * cb.p0[2]) / det;
+                const double wz = (cb.p0[0] * dv - cb.p2[0] * du) / det;
+                const double px = static_cast<double>(cb.g110[0]) * wx + static_cast<double>(cb.g110[1]) * Y +
+                                  static_cast<double>(cb.g110[2]) * wz + cb.g110[3];
+                const double py = static_cast<double>(cb.g111[0]) * wx + static_cast<double>(cb.g111[1]) * Y +
+                                  static_cast<double>(cb.g111[2]) * wz + cb.g111[3];
+                const double pz = static_cast<double>(cb.g112[0]) * wx + static_cast<double>(cb.g112[1]) * Y +
+                                  static_cast<double>(cb.g112[2]) * wz + cb.g112[3];
+                const double n = std::sqrt(px * px + py * py + pz * pz);
+                if (n > 0.1)
+                {
+                    pt_lat = std::asin(std::clamp(pz / n, -1.0, 1.0)) * kRadToDeg;
+                    pt_lon = std::atan2(py, px) * kRadToDeg;
+                }
+            }
+            else
+            {
+                const double span_deg = 9.0;
+                pt_lat = out_lat + dv * span_deg;
+                pt_lon = out_lon + (du * span_deg) / cos_lat;
+            }
+
+            float rain_mmh = 0.0f;
+            sample_grid(grid_table.data(), pt_lat, pt_lon, s.scatter, s.cell_blend, s.grid_smooth, slice_c, rain_mmh);
+
+            for (int z = 0; z < 31; ++z)
+            {
+                const size_t off = (static_cast<size_t>(z) * 256u * 256u + static_cast<size_t>(y) * 256u + x) * c_bpp;
+                pack_texel(cloud_fmt, slice_c[z], clouds_out.data() + off);
+            }
+            if (r_bpp > 0)
+            {
+                const size_t roff = (static_cast<size_t>(y) * 256u + x) * r_bpp;
+                pack_texel(rain_fmt, rain_mmh, rain_out.data() + roff);
+            }
+        }
+    }
+    return true;
+}
+
+void build_worker()
+{
+    log_msg("weather builder worker started");
+    std::vector<uint8_t> grid_table(cswx::kMaxGridTableBytes);
+    std::vector<uint8_t> local_clouds;
+    std::vector<uint8_t> local_rain;
+
+    uint64_t built_settings_ver = 0;
+    double built_lat = NAN;
+    double built_lon = NAN;
+    CbTransform built_cb{};
+    ULONGLONG last_build_ms = 0;
+
+    while (!g_stop_threads.load(std::memory_order_relaxed))
+    {
+        {
+            std::unique_lock lk(g_build_wake_mutex);
+            g_build_cv.wait_for(lk, std::chrono::milliseconds(250),
+                                [] { return g_stop_threads.load(std::memory_order_relaxed); });
+        }
+        if (g_stop_threads.load(std::memory_order_relaxed))
+            break;
+        if (!g_capture_done.load(std::memory_order_acquire) || !g_session_active.load(std::memory_order_acquire))
+            continue;
+
+        cswx::WeatherSettings s;
+        {
+            const std::lock_guard lock(g_state_mutex);
+            s = g_settings;
+        }
+        if (!s.dynamic_clouds)
+            continue;
+
+        CbTransform cb;
+        uint64_t cb_seq = 0;
+        {
+            const std::lock_guard lock(g_transform_mutex);
+            cb = g_cb_snap;
+            cb_seq = g_cb_snap_seq.load(std::memory_order_acquire);
+        }
+        double grid_lat = NAN, grid_lon = NAN;
+        if (!decode_cb_center(cb, grid_lat, grid_lon))
+            continue;
+
+        const ULONGLONG now_ms = GetTickCount64();
+        const uint64_t s_ver = g_settings_ver.load(std::memory_order_relaxed);
+        const char *div_reason = detect_transform_divergence(cb, built_cb, grid_lat, grid_lon, built_lat, built_lon);
+        const bool moved = (div_reason == nullptr) &&
+                           (std::abs(grid_lat - built_lat) > 0.015 || std::abs(grid_lon - built_lon) > 0.015);
+        const bool first_build = (g_staging_ready_seq.load(std::memory_order_relaxed) == 0);
+        const bool settings_changed = (s_ver != built_settings_ver);
+        const bool periodic = ((now_ms - last_build_ms) >= 15000ULL);
+        const char *build_reason = first_build      ? "init"
+                                 : settings_changed ? "settings"
+                                 : div_reason       ? div_reason
+                                 : moved            ? "move"
+                                 : periodic         ? "periodic"
+                                                    : nullptr;
+        if (!build_reason)
+            continue;
+
+        const auto cloud_fmt = g_targets.cloud_fmt;
+        const auto rain_fmt = g_targets.rain_fmt;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!generate_weather_staging(s, cb, cloud_fmt, rain_fmt, grid_lat, grid_lon, grid_table, local_clouds, local_rain))
+            continue;
+        const double built_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+        // Discard if the camera jumped/rebased while building asynchronously.
+        CbTransform latest_cb{};
+        double latest_lat = NAN, latest_lon = NAN;
+        {
+            const std::lock_guard lock(g_transform_mutex);
+            latest_cb = g_cb_snap;
+        }
+        if (decode_cb_center(latest_cb, latest_lat, latest_lon))
+        {
+            const char *stale_div =
+                detect_transform_divergence(latest_cb, cb, latest_lat, latest_lon, grid_lat, grid_lon, 0.03, 0.20);
+            if (stale_div != nullptr)
+            {
+                log_msg("intent [async-discard]: dropped stale async build (%s, built %.3f,%.3f vs live %.3f,%.3f)",
+                        stale_div, grid_lat, grid_lon, latest_lat, latest_lon);
+                continue;
+            }
+        }
+
+        uint64_t new_seq = 0;
+        bool discarded = false;
+        {
+            const std::lock_guard lock(g_staging_mutex);
+            if (cb_seq < g_staging_cb_seq && g_staging_cb.valid &&
+                detect_transform_divergence(g_staging_cb, cb, g_staging_lat, g_staging_lon, grid_lat, grid_lon, 0.03,
+                                            0.20) != nullptr)
+            {
+                discarded = true;
+            }
+            else
+            {
+                g_staging_clouds.swap(local_clouds);
+                g_staging_rain.swap(local_rain);
+                g_staging_cloud_fmt = cloud_fmt;
+                g_staging_rain_fmt = rain_fmt;
+                g_staging_lat = grid_lat;
+                g_staging_lon = grid_lon;
+                g_staging_cb = cb;
+                g_staging_cb_seq = cb_seq;
+                new_seq = g_staging_ready_seq.fetch_add(1, std::memory_order_release) + 1;
+            }
+        }
+        if (discarded)
+        {
+            log_msg("intent [async-discard]: dropped stale async build (cb_seq %llu superseded by sync %llu)",
+                    static_cast<unsigned long long>(cb_seq), static_cast<unsigned long long>(g_staging_cb_seq));
+            continue;
+        }
+        if (std::strcmp(build_reason, "periodic") != 0)
+        {
+            double cu = 0.0, cv = 0.0;
+            compute_uv_cam(cb, cu, cv);
+            log_msg("intent [async-build]: reason=%s cb=(%.3f,%.3f) u=(%.4f,%.4f) staged seq=%llu in %.1f ms",
+                    build_reason, grid_lat, grid_lon, cu, cv, static_cast<unsigned long long>(new_seq), built_ms);
+        }
+
+        built_settings_ver = s_ver;
+        built_lat = grid_lat;
+        built_lon = grid_lon;
+        built_cb = cb;
+        last_build_ms = now_ms;
+    }
+}
+
+void ensure_backup_textures(reshade::api::device *dev)
+{
+    auto clone_tex = [&](reshade::api::resource src, reshade::api::resource &dst) {
+        if (src.handle == 0 || dst.handle != 0)
+            return;
+        reshade::api::resource_desc bd = dev->get_resource_desc(src);
+        bd.heap = reshade::api::memory_heap::default_;
+        bd.usage = reshade::api::resource_usage::copy_dest | reshade::api::resource_usage::copy_source;
+        bd.flags = reshade::api::resource_flags::none;
+        dev->create_resource(bd, nullptr, reshade::api::resource_usage::copy_dest, &dst);
+    };
+    for (size_t i = 0; i < 2; ++i)
+    {
+        clone_tex(g_targets.cloud_maps[i], g_targets.backup_cloud[i]);
+        clone_tex(g_targets.rain_maps[i], g_targets.backup_rain[i]);
+    }
+}
+
+void snapshot_targets_to_backup(reshade::api::command_list *cmd)
+{
+    tl_in_own_copy = true;
+    auto copy_Pair = [&](reshade::api::resource src, reshade::api::resource dst) {
+        if (src.handle == 0 || dst.handle == 0)
+            return;
+        cmd->barrier(src, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::copy_source);
+        cmd->copy_texture_region(src, 0, nullptr, dst, 0, nullptr);
+        cmd->barrier(src, reshade::api::resource_usage::copy_source, reshade::api::resource_usage::shader_resource);
+    };
+    for (size_t i = 0; i < 2; ++i)
+    {
+        copy_Pair(g_targets.cloud_maps[i], g_targets.backup_cloud[i]);
+        copy_Pair(g_targets.rain_maps[i], g_targets.backup_rain[i]);
+    }
+    tl_in_own_copy = false;
+    g_backup_initialized = true;
+}
+
+void restore_backup_to_targets(reshade::api::command_list *cmd)
+{
+    tl_in_own_copy = true;
+    auto copy_Pair = [&](reshade::api::resource src, reshade::api::resource dst) {
+        if (src.handle == 0 || dst.handle == 0)
+            return;
+        cmd->barrier(src, reshade::api::resource_usage::copy_dest, reshade::api::resource_usage::copy_source);
+        cmd->barrier(dst, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::copy_dest);
+        cmd->copy_texture_region(src, 0, nullptr, dst, 0, nullptr);
+        cmd->barrier(dst, reshade::api::resource_usage::copy_dest, reshade::api::resource_usage::shader_resource);
+        cmd->barrier(src, reshade::api::resource_usage::copy_source, reshade::api::resource_usage::copy_dest);
+    };
+    for (size_t i = 0; i < 2; ++i)
+    {
+        copy_Pair(g_targets.backup_cloud[i], g_targets.cloud_maps[i]);
+        copy_Pair(g_targets.backup_rain[i], g_targets.rain_maps[i]);
+    }
+    tl_in_own_copy = false;
+}
+
+bool read_cb_transform_direct(reshade::api::device *dev, const CbBinding &cb1, const CbBinding &cb2, CbTransform &out)
+{
+    if (g_cb1_needs_barrier || g_cb2_needs_barrier || cb1.buf == 0 || cb2.buf == 0)
+        return false;
+
+    void *p2_raw = nullptr;
+    if (!dev->map_buffer_region({ cb2.buf }, 0, UINT64_MAX, reshade::api::map_access::read_only, &p2_raw) || !p2_raw)
+        return false;
+
+    const auto *b2 = static_cast<const uint8_t *>(p2_raw) + cb2.offset;
+    std::memcpy(out.p0, b2 + 0, 16);
+    std::memcpy(out.p2, b2 + 32, 16);
+
+    if (cb1.buf == cb2.buf)
+    {
+        const auto *b1 = static_cast<const uint8_t *>(p2_raw) + cb1.offset + 110u * 16u;
+        std::memcpy(out.g110, b1 + 0, 16);
+        std::memcpy(out.g111, b1 + 16, 16);
+        std::memcpy(out.g112, b1 + 32, 16);
+        std::memcpy(out.g117, b1 + 112, 16);
+        dev->unmap_buffer_region({ cb2.buf });
+    }
+    else
+    {
+        dev->unmap_buffer_region({ cb2.buf });
+        void *p1_raw = nullptr;
+        if (!dev->map_buffer_region({ cb1.buf }, 0, UINT64_MAX, reshade::api::map_access::read_only, &p1_raw) || !p1_raw)
+            return false;
+        const auto *b1 = static_cast<const uint8_t *>(p1_raw) + cb1.offset + 110u * 16u;
+        std::memcpy(out.g110, b1 + 0, 16);
+        std::memcpy(out.g111, b1 + 16, 16);
+        std::memcpy(out.g112, b1 + 32, 16);
+        std::memcpy(out.g117, b1 + 112, 16);
+        dev->unmap_buffer_region({ cb1.buf });
+    }
+
+    const double p0_norm = std::hypot(std::hypot(out.p0[0], out.p0[1]), out.p0[2]);
+    if (!std::isfinite(p0_norm) || !(p0_norm > 1e-9))
+        return false;
+    out.valid = true;
+    double tmp_lat = 0.0, tmp_lon = 0.0;
+    if (!decode_cb_center(out, tmp_lat, tmp_lon))
+    {
+        out.valid = false;
+        return false;
+    }
+    return true;
+}
+
+CbBinding resolve_live_cb(uint64_t cmd_native, uint32_t slot_idx, const CbBinding &fallback)
+{
+    if (slot_idx == UINT32_MAX)
+        return fallback;
+    BoundSlot slot{};
+    for (const auto &e : tl_cmd_cb)
+    {
+        if (e.cmd == cmd_native && e.table.heap != 0)
+        {
+            slot = e.table;
+            break;
+        }
+    }
+    const std::lock_guard lock(g_cb_mutex);
+    if (slot.heap == 0)
+    {
+        const auto cit = g_cmd_cb_table.find(cmd_native);
+        if (cit != g_cmd_cb_table.end() && cit->second.heap != 0)
+            slot = cit->second;
+    }
+    if (slot.heap != 0)
+    {
+        const auto hit = g_cb_heap_slots.find(slot.heap);
+        if (hit != g_cb_heap_slots.end())
+        {
+            CbBinding out{};
+            if (hit->second.get(slot.offset + slot_idx, out))
+                return out;
+        }
+    }
+    return fallback;
+}
+
+bool on_dispatch(reshade::api::command_list *cmd, uint32_t gx, uint32_t gy, uint32_t gz)
+{
+    const uint64_t cmd_native = cmd->get_native();
+    if (cmd_native != tl_cloud_cmd && cmd_native != g_active_cloud_cmd.load(std::memory_order_relaxed))
+        return false;
+
+    const bool session_on = g_session_active.load(std::memory_order_acquire);
+    if (!g_capture_done.load(std::memory_order_acquire))
+    {
+        if (!session_on)
+            return false;
+        const std::lock_guard lock(g_gpu_mutex);
+        if (g_upload_buf.handle == 0 || g_upload_dev != cmd->get_device())
+            return false;
+        auto it = g_cmd_states.find(cmd_native);
+        if (it == g_cmd_states.end())
+        {
+            log_msg("ch_cloudDensity dispatch (%ux%ux%u): no cmd descriptor state yet", gx, gy, gz);
+            return false;
+        }
+
+        std::array<reshade::api::resource, 8> srv_slot_res{};
+        std::vector<reshade::api::resource> tex2d_rain, tex3d_256;
+        uint32_t cb_param = UINT32_MAX, cb1_slot = UINT32_MAX, cb2_slot = UINT32_MAX;
+        CbBinding cb1_found{}, cb2_found{};
+
+        auto inspect_srv = [&](const DescriptorEntry &e, uint32_t param, uint32_t k) {
+            if (e.view_or_buf == 0)
+                return;
+            const auto vit = g_view_to_res.find(e.view_or_buf);
+            if (vit == g_view_to_res.end())
+                return;
+            const auto rit = g_res_descs.find(vit->second);
+            if (rit == g_res_descs.end())
+                return;
+            const auto &d = rit->second;
+            const reshade::api::resource r = { vit->second };
+            if (param == 1 && k < 8)
+                srv_slot_res[k] = r;
+            if (d.type == reshade::api::resource_type::texture_3d && d.texture.width == 256 &&
+                d.texture.height == 256 && d.texture.depth_or_layers == 32 &&
+                e.type != reshade::api::descriptor_type::unordered_access_view)
+            {
+                if (std::find(tex3d_256.begin(), tex3d_256.end(), r) == tex3d_256.end())
+                    tex3d_256.push_back(r);
+            }
+            else if (d.type == reshade::api::resource_type::texture_2d && d.texture.width == 256 &&
+                     d.texture.height == 256 &&
+                     (d.texture.format == reshade::api::format::r16_float ||
+                      d.texture.format == reshade::api::format::r32_float))
+            {
+                if (std::find(tex2d_rain.begin(), tex2d_rain.end(), r) == tex2d_rain.end())
+                    tex2d_rain.push_back(r);
+            }
+        };
+
+        for (const auto &[param, slot] : it->second.tables)
+        {
+            const auto hit = g_heap_slots.find(slot.heap);
+            if (hit == g_heap_slots.end())
+                continue;
+            for (uint32_t k = 0; k < 64; ++k)
+            {
+                const auto eit = hit->second.find(slot.offset + k);
+                if (eit == hit->second.end())
+                    continue;
+                inspect_srv(eit->second, param, k);
+                if (param == 2 && k < 16 && is_cb_descriptor(eit->second.type) && eit->second.view_or_buf != 0)
+                {
+                    const CbBinding b{ eit->second.view_or_buf, eit->second.buf_offset, eit->second.buf_size };
+                    log_msg("ch_cloudDensity CB slot param=%u idx=%u buf=0x%llx off=%llu size=%llu", param, k,
+                            static_cast<unsigned long long>(b.buf), static_cast<unsigned long long>(b.offset),
+                            static_cast<unsigned long long>(b.size));
+                    if (k == 1 && (b.size >= 4608 || b.size == UINT64_MAX))
+                    {
+                        cb_param = param;
+                        cb1_slot = k;
+                        cb1_found = b;
+                    }
+                    else if (k == 2 && (b.size >= 128 || b.size == UINT64_MAX))
+                    {
+                        cb_param = param;
+                        cb2_slot = k;
+                        cb2_found = b;
+                    }
+                }
+            }
+        }
+
+        log_msg("ch_cloudDensity dispatch (%ux%ux%u): tex3d_256=%zu tex2d_rain=%zu cb1=0x%llx cb2=0x%llx",
+                gx, gy, gz, tex3d_256.size(), tex2d_rain.size(), static_cast<unsigned long long>(cb1_found.buf),
+                static_cast<unsigned long long>(cb2_found.buf));
+
+        if (tex3d_256.size() < 2)
+            return false;
+
+        // Prefer exact SRV t5/t6 and t2/t3 slots when present
+        if (srv_slot_res[5].handle && srv_slot_res[6].handle &&
+            g_res_descs[srv_slot_res[5].handle].texture.depth_or_layers == 32 &&
+            g_res_descs[srv_slot_res[6].handle].texture.depth_or_layers == 32)
+        {
+            g_targets.cloud_maps[0] = srv_slot_res[5];
+            g_targets.cloud_maps[1] = srv_slot_res[6];
+        }
+        else
+        {
+            g_targets.cloud_maps[0] = tex3d_256[0];
+            g_targets.cloud_maps[1] = tex3d_256[1];
+        }
+        g_targets.cloud_fmt = g_res_descs[g_targets.cloud_maps[0].handle].texture.format;
+
+        if (srv_slot_res[2].handle && srv_slot_res[3].handle &&
+            g_res_descs[srv_slot_res[2].handle].texture.format == reshade::api::format::r16_float)
+        {
+            g_targets.rain_maps[0] = srv_slot_res[2];
+            g_targets.rain_maps[1] = srv_slot_res[3];
+        }
+        else if (tex2d_rain.size() >= 2)
+        {
+            g_targets.rain_maps[0] = tex2d_rain[0];
+            g_targets.rain_maps[1] = tex2d_rain[1];
+        }
+        if (g_targets.rain_maps[0].handle != 0)
+            g_targets.rain_fmt = g_res_descs[g_targets.rain_maps[0].handle].texture.format;
+
+        {
+            const std::lock_guard cblock(g_cb_mutex);
+            g_cb_table_param = cb_param;
+            g_cb1_slot = cb1_slot;
+            g_cb2_slot = cb2_slot;
+            g_last_cb1 = cb1_found;
+            g_last_cb2 = cb2_found;
+            if (cb_param != UINT32_MAX)
+            {
+                const auto tit = it->second.tables.find(cb_param);
+                if (tit != it->second.tables.end())
+                    g_cmd_cb_table[cmd_native] = tit->second;
+            }
+            reshade::api::device *dev = cmd->get_device();
+            if (cb1_found.buf)
+                g_cb1_needs_barrier = (dev->get_resource_desc({ cb1_found.buf }).heap == reshade::api::memory_heap::default_);
+            if (cb2_found.buf)
+                g_cb2_needs_barrier = (dev->get_resource_desc({ cb2_found.buf }).heap == reshade::api::memory_heap::default_);
+        }
+
+        ensure_backup_textures(cmd->get_device());
+        g_capture_done.store(true, std::memory_order_release);
+        g_hook_active.store(session_on, std::memory_order_relaxed);
+        update_tracking_cb();
+        log_msg("captured weather maps cleanly: t5/t6 fmt=%u rain fmt=%u cb_param=%u (cb1=%u cb2=%u)",
+                static_cast<unsigned>(g_targets.cloud_fmt), static_cast<unsigned>(g_targets.rain_fmt),
+                cb_param, cb1_slot, cb2_slot);
+    }
+
+    reshade::api::device *dev = cmd->get_device();
+    if (g_upload_buf.handle == 0 || g_upload_dev != dev)
+        return false;
+
+    if (g_session_reset_backup.exchange(false, std::memory_order_acq_rel))
+    {
+        g_backup_initialized = false;
+        g_injected_active = false;
+        g_uploaded_seq = 0;
+        g_uploaded_lat = NAN;
+        g_uploaded_lon = NAN;
+        g_uploaded_cb = {};
+        g_gpu_upload_pending = false;
+        g_last_cb_read_ms = 0;
+        g_logged_wait_provider = false;
+    }
+
+    cswx::WeatherSettings s;
+    {
+        const std::lock_guard lock(g_state_mutex);
+        s = g_settings;
+    }
+    g_hook_active.store(session_on, std::memory_order_relaxed);
+
+    if (!session_on || !s.dynamic_clouds)
+    {
+        g_redirect_backups.store(false, std::memory_order_relaxed);
+        if (g_injected_active && g_backup_initialized)
+        {
+            restore_backup_to_targets(cmd);
+            g_injected_active = false;
+            g_backup_initialized = false;
+            g_uploaded_seq = 0;
+            g_uploaded_lat = NAN;
+            g_uploaded_lon = NAN;
+            g_uploaded_cb = {};
+            g_gpu_upload_pending = false;
+            g_logged_wait_provider = false;
+            log_msg("intent [restore]: restored default MSFS weather maps from GPU backup (%s)",
+                    !session_on ? "Left Session" : "Dynamic Clouds OFF");
+        }
+        return false;
+    }
+
+    const ULONGLONG now_ms = GetTickCount64();
+    const CbBinding cb1 = resolve_live_cb(cmd_native, g_cb1_slot, g_last_cb1);
+    const CbBinding cb2 = resolve_live_cb(cmd_native, g_cb2_slot, g_last_cb2);
+
+    // 1. Read live CB transform directly on CPU (0ms lag); cache identical same-frame dispatches (< 8 ms).
+    CbTransform live_cb{};
+    uint64_t snap_seq = g_cb_snap_seq.load(std::memory_order_acquire);
+    bool got_direct = false;
+    const bool same_cb_bindings =
+        (cb1.buf != 0 && cb2.buf != 0 && cb1.buf == g_last_read_cb1.buf && cb1.offset == g_last_read_cb1.offset &&
+         cb2.buf == g_last_read_cb2.buf && cb2.offset == g_last_read_cb2.offset && g_last_read_cb.valid &&
+         (now_ms - g_last_cb_read_ms) < 8ULL);
+    if (same_cb_bindings)
+    {
+        live_cb = g_last_read_cb;
+        got_direct = true;
+    }
+    else if (cb1.buf != 0 && cb2.buf != 0 && read_cb_transform_direct(dev, cb1, cb2, live_cb))
+    {
+        got_direct = true;
+        g_last_cb_read_ms = now_ms;
+        g_last_read_cb1 = cb1;
+        g_last_read_cb2 = cb2;
+        g_last_read_cb = live_cb;
+        if (!g_logged_cb_mode)
+        {
+            g_logged_cb_mode = true;
+            log_msg("CB read mode: direct CPU upload-heap map (0ms lag)");
+        }
+        double clat = NAN, clon = NAN;
+        if (decode_cb_center(live_cb, clat, clon))
+        {
+            g_cb_lat.store(clat, std::memory_order_relaxed);
+            g_cb_lon.store(clon, std::memory_order_relaxed);
+        }
+        {
+            const std::lock_guard lock(g_transform_mutex);
+            g_cb_snap = live_cb;
+        }
+        snap_seq = g_cb_snap_seq.fetch_add(1, std::memory_order_release) + 1;
+    }
+    else if (g_cb_readback.handle != 0)
+    {
+        if (g_cb_copy_pending && (now_ms - g_cb_copy_ms >= 100ULL))
+        {
+            void *rb = nullptr;
+            if (dev->map_buffer_region(g_cb_readback, 0, kCbReadbackBytes, reshade::api::map_access::read_only, &rb) && rb)
+            {
+                const auto *src = static_cast<const uint8_t *>(rb);
+                std::memcpy(live_cb.p0, src + 0, 16);
+                std::memcpy(live_cb.p2, src + 32, 16);
+                std::memcpy(live_cb.g110, src + 128 + 0, 16);
+                std::memcpy(live_cb.g111, src + 128 + 16, 16);
+                std::memcpy(live_cb.g112, src + 128 + 32, 16);
+                std::memcpy(live_cb.g117, src + 128 + 112, 16);
+                dev->unmap_buffer_region(g_cb_readback);
+                live_cb.valid = true;
+                if (!g_logged_cb_mode)
+                {
+                    g_logged_cb_mode = true;
+                    log_msg("CB read mode: GPU readback fallback");
+                }
+                double clat = NAN, clon = NAN;
+                if (decode_cb_center(live_cb, clat, clon))
+                {
+                    g_cb_lat.store(clat, std::memory_order_relaxed);
+                    g_cb_lon.store(clon, std::memory_order_relaxed);
+                }
+                {
+                    const std::lock_guard lock(g_transform_mutex);
+                    g_cb_snap = live_cb;
+                }
+                snap_seq = g_cb_snap_seq.fetch_add(1, std::memory_order_release) + 1;
+                wake_builder();
+            }
+            g_cb_copy_pending = false;
+        }
+        if (!g_cb_copy_pending && (g_cb_snap_seq.load(std::memory_order_relaxed) == 0 || (now_ms - g_cb_copy_ms >= 200ULL)))
+        {
+            if (cb1.buf != 0 && cb2.buf != 0)
+            {
+                if (g_cb2_needs_barrier)
+                    cmd->barrier({ cb2.buf }, reshade::api::resource_usage::constant_buffer,
+                                 reshade::api::resource_usage::copy_source);
+                if (g_cb1_needs_barrier)
+                    cmd->barrier({ cb1.buf }, reshade::api::resource_usage::constant_buffer,
+                                 reshade::api::resource_usage::copy_source);
+                cmd->copy_buffer_region({ cb2.buf }, cb2.offset, g_cb_readback, 0, 128);
+                cmd->copy_buffer_region({ cb1.buf }, cb1.offset + 110u * 16u, g_cb_readback, 128, 128);
+                if (g_cb2_needs_barrier)
+                    cmd->barrier({ cb2.buf }, reshade::api::resource_usage::copy_source,
+                                 reshade::api::resource_usage::constant_buffer);
+                if (g_cb1_needs_barrier)
+                    cmd->barrier({ cb1.buf }, reshade::api::resource_usage::copy_source,
+                                 reshade::api::resource_usage::constant_buffer);
+                g_cb_copy_pending = true;
+                g_cb_copy_ms = now_ms;
+            }
+        }
+        if (!live_cb.valid)
+        {
+            const std::lock_guard lock(g_transform_mutex);
+            live_cb = g_cb_snap;
+            snap_seq = g_cb_snap_seq.load(std::memory_order_acquire);
+        }
+    }
+
+    const auto cloud_maps = g_targets.cloud_maps;
+    const auto rain_maps = g_targets.rain_maps;
+    const auto cloud_fmt = g_targets.cloud_fmt;
+    const auto rain_fmt = g_targets.rain_fmt;
+
+    double cb_lat = NAN, cb_lon = NAN;
+    const bool have_center = decode_cb_center(live_cb, cb_lat, cb_lon);
+    const uint64_t ready_seq = g_staging_ready_seq.load(std::memory_order_acquire);
+    const char *sync_reason =
+        have_center ? detect_transform_divergence(live_cb, g_uploaded_cb, cb_lat, cb_lon, g_uploaded_lat, g_uploaded_lon)
+                    : nullptr;
+    bool need_sync = have_center && (sync_reason != nullptr || ready_seq == 0);
+    if (need_sync && !sync_reason)
+        sync_reason = "first-staging";
+
+    // 2. If no jump/rebase detected, try applying an already-staged background build after validating its transform.
+    if (!need_sync)
+    {
+        if (ready_seq == 0)
+            return false;
+        if (!g_backup_initialized)
+        {
+            snapshot_targets_to_backup(cmd);
+            log_msg("intent [snapshot]: captured stock MSFS weather maps to GPU backup (Dynamic Clouds ON)");
+        }
+        g_redirect_backups.store(true, std::memory_order_relaxed);
+
+        if (ready_seq != g_uploaded_seq)
+        {
+            const std::lock_guard lock(g_staging_mutex);
+            if (g_staging_cloud_fmt != cloud_fmt || g_staging_clouds.empty())
+                return false;
+
+            const char *stage_div =
+                have_center
+                    ? detect_transform_divergence(live_cb, g_staging_cb, cb_lat, cb_lon, g_staging_lat, g_staging_lon)
+                    : nullptr;
+            if (stage_div != nullptr)
+            {
+                log_msg("intent [reject-staging]: staged (%s) diverged from live CB (%.3f,%.3f vs staged %.3f,%.3f); "
+                        "rebuilding synchronously",
+                        stage_div, cb_lat, cb_lon, g_staging_lat, g_staging_lon);
+                need_sync = true;
+                sync_reason = "stale-staging";
+            }
+            else
+            {
+                void *mapped = nullptr;
+                if (!dev->map_buffer_region(g_upload_buf, 0, kUploadTotalBytes, reshade::api::map_access::write_only,
+                                            &mapped) ||
+                    !mapped)
+                    return false;
+
+                uint8_t *dst = static_cast<uint8_t *>(mapped);
+                std::memcpy(dst, g_staging_clouds.data(), g_staging_clouds.size());
+                bool have_rain = false;
+                if (!g_staging_rain.empty() && g_staging_rain_fmt == rain_fmt)
+                {
+                    std::memcpy(dst + kUploadCloudBytes, g_staging_rain.data(), g_staging_rain.size());
+                    have_rain = true;
+                }
+                dev->unmap_buffer_region(g_upload_buf);
+                g_uploaded_has_rain = have_rain;
+                g_uploaded_lat = g_staging_lat;
+                g_uploaded_lon = g_staging_lon;
+                g_uploaded_cb = g_staging_cb;
+                g_uploaded_seq = ready_seq;
+                g_gpu_upload_pending = true;
+                log_msg("intent [upload]: applied async staged seq=%llu for (%.3f,%.3f) (rain=%d)",
+                        static_cast<unsigned long long>(ready_seq), g_uploaded_lat, g_uploaded_lon, have_rain ? 1 : 0);
+            }
+        }
+    }
+
+    // 3. On init, fast-slew/teleport, MSFS floating-origin rebase, or stale staging, rebuild synchronously for exact coords.
+    if (need_sync)
+    {
+        const auto sync_t0 = std::chrono::steady_clock::now();
+        double built_lat = NAN, built_lon = NAN;
+        if (!generate_weather_staging(s, live_cb, cloud_fmt, rain_fmt, built_lat, built_lon, g_sync_grid_table,
+                                      g_sync_clouds, g_sync_rain))
+        {
+            if (!g_logged_wait_provider)
+            {
+                g_logged_wait_provider = true;
+                const char *prov = (s.provider == cswx::Provider::DwdIcon) ? "DWD ICON" : "NOAA GFS";
+                log_msg("intent [wait]: %s grid not ready at (%.3f,%.3f); leaving stock weather untouched", prov, cb_lat,
+                        cb_lon);
+            }
+            return false;
+        }
+        g_logged_wait_provider = false;
+        const double sync_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sync_t0).count();
+
+        if (!g_backup_initialized)
+        {
+            snapshot_targets_to_backup(cmd);
+            log_msg("intent [snapshot]: captured stock MSFS weather maps to GPU backup (Dynamic Clouds ON)");
+        }
+        g_redirect_backups.store(true, std::memory_order_relaxed);
+
+        void *mapped = nullptr;
+        if (!dev->map_buffer_region(g_upload_buf, 0, kUploadTotalBytes, reshade::api::map_access::write_only, &mapped) ||
+            !mapped)
+            return false;
+
+        uint8_t *dst = static_cast<uint8_t *>(mapped);
+        std::memcpy(dst, g_sync_clouds.data(), g_sync_clouds.size());
+        bool have_rain = false;
+        if (!g_sync_rain.empty())
+        {
+            std::memcpy(dst + kUploadCloudBytes, g_sync_rain.data(), g_sync_rain.size());
+            have_rain = true;
+        }
+        dev->unmap_buffer_region(g_upload_buf);
+
+        uint64_t new_seq = 0;
+        {
+            const std::lock_guard lock(g_staging_mutex);
+            g_staging_clouds.swap(g_sync_clouds);
+            g_staging_rain.swap(g_sync_rain);
+            g_staging_cloud_fmt = cloud_fmt;
+            g_staging_rain_fmt = rain_fmt;
+            g_staging_lat = built_lat;
+            g_staging_lon = built_lon;
+            g_staging_cb = live_cb;
+            g_staging_cb_seq = snap_seq;
+            new_seq = g_staging_ready_seq.fetch_add(1, std::memory_order_release) + 1;
+        }
+        double cur_u = 0.0, cur_v = 0.0, prev_u = 0.0, prev_v = 0.0;
+        compute_uv_cam(live_cb, cur_u, cur_v);
+        if (g_uploaded_cb.valid)
+            compute_uv_cam(g_uploaded_cb, prev_u, prev_v);
+        log_msg("intent [sync-rebuild]: reason=%s cb=(%.3f,%.3f) u=(%.4f,%.4f) prev=(%.3f,%.3f u=%.4f,%.4f) "
+                "built=%.1f ms (seq=%llu, rain=%d)",
+                sync_reason ? sync_reason : "sync", built_lat, built_lon, cur_u, cur_v, g_uploaded_lat, g_uploaded_lon,
+                prev_u, prev_v, sync_ms, static_cast<unsigned long long>(new_seq), have_rain ? 1 : 0);
+
+        g_uploaded_has_rain = have_rain;
+        g_uploaded_lat = built_lat;
+        g_uploaded_lon = built_lon;
+        g_uploaded_cb = live_cb;
+        g_uploaded_seq = new_seq;
+        g_gpu_upload_pending = true;
+    }
+
+    if (g_gpu_upload_pending || !g_injected_active)
+    {
+        tl_in_own_copy = true;
+        for (auto tex : cloud_maps)
+        {
+            if (tex.handle == 0)
+                continue;
+            cmd->barrier(tex, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::copy_dest);
+            cmd->copy_buffer_to_texture(g_upload_buf, 0, 256, 256, tex, 0);
+            cmd->barrier(tex, reshade::api::resource_usage::copy_dest, reshade::api::resource_usage::shader_resource);
+        }
+        if (g_uploaded_has_rain)
+        {
+            for (auto tex : rain_maps)
+            {
+                if (tex.handle == 0)
+                    continue;
+                cmd->barrier(tex, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::copy_dest);
+                cmd->copy_buffer_to_texture(g_upload_buf, kUploadCloudBytes, 256, 256, tex, 0);
+                cmd->barrier(tex, reshade::api::resource_usage::copy_dest, reshade::api::resource_usage::shader_resource);
+            }
+        }
+        tl_in_own_copy = false;
+        g_gpu_upload_pending = false;
+        g_injected_active = true;
+    }
+
+    if (!g_logged_target)
+    {
+        g_logged_target = true;
+        log_msg("uploaded weather maps to GPU (seq=%llu, rain=%d, direct_cb=%d)",
+                static_cast<unsigned long long>(g_uploaded_seq), g_uploaded_has_rain ? 1 : 0, got_direct ? 1 : 0);
+    }
+    return false;
+}
+} // namespace
+
+extern "C" __declspec(dllexport) const char *NAME = "ClearStream WX v0.1";
+extern "C" __declspec(dllexport) const char *DESCRIPTION =
+    "Standalone NOAA GFS and DWD ICON Live Weather injector for MSFS 2024 (v0.1 beta)";
+
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
+{
+    if (reason == DLL_PROCESS_ATTACH)
+    {
+        if (!reshade::register_addon(hModule))
+            return FALSE;
+
+        g_addon_mutex = CreateMutexW(nullptr, FALSE, L"Local\\ClearStreamWX_AddonLoaded");
+        reset_log();
+        g_ipc.open();
+        {
+            const std::lock_guard lock(g_state_mutex);
+            g_settings = cswx::load_settings_ini();
+            g_ipc.write_settings(g_settings, 1);
+            g_last_seq = 1;
+            g_dyn_enabled.store(g_settings.dynamic_clouds, std::memory_order_relaxed);
+        }
+        log_msg("ClearStream WX v0.1 loaded");
+
+        auto provider_log = [](const std::string &m) {
+            log_msg("%s", m.c_str());
+            {
+                const std::lock_guard lock(g_state_mutex);
+                g_provider_status = m;
+            }
+            wake_builder();
+        };
+        noaa_gfs::start(provider_log);
+        dwd_icon::start(provider_log);
+        g_stop_threads.store(false, std::memory_order_relaxed);
+        g_sim_thread = std::thread(sim_worker);
+        g_build_thread = std::thread(build_worker);
+
+        reshade::register_event<reshade::addon_event::init_device>(on_init_device);
+        reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
+        reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
+        reshade::register_event<reshade::addon_event::destroy_pipeline>(on_destroy_pipeline);
+        reshade::register_event<reshade::addon_event::destroy_resource>(on_destroy_resource);
+        reshade::register_event<reshade::addon_event::init_resource_view>(on_init_resource_view);
+        reshade::register_event<reshade::addon_event::destroy_resource_view>(on_destroy_resource_view);
+        reshade::register_event<reshade::addon_event::update_descriptor_tables>(on_update_descriptor_tables);
+        reshade::register_event<reshade::addon_event::copy_descriptor_tables>(on_copy_descriptor_tables);
+        reshade::register_event<reshade::addon_event::bind_pipeline>(on_bind_pipeline);
+        reshade::register_event<reshade::addon_event::bind_descriptor_tables>(on_bind_descriptor_tables);
+        reshade::register_event<reshade::addon_event::push_descriptors>(on_push_descriptors);
+        reshade::register_event<reshade::addon_event::copy_buffer_to_texture>(on_copy_buffer_to_texture);
+        reshade::register_event<reshade::addon_event::copy_texture_region>(on_copy_texture_region);
+        reshade::register_event<reshade::addon_event::copy_resource>(on_copy_resource);
+        reshade::register_event<reshade::addon_event::dispatch>(on_dispatch);
+    }
+    else if (reason == DLL_PROCESS_DETACH)
+    {
+        g_stop_threads.store(true, std::memory_order_relaxed);
+        wake_builder();
+        noaa_gfs::stop();
+        dwd_icon::stop();
+        if (g_sim_thread.joinable())
+            g_sim_thread.detach();
+        if (g_build_thread.joinable())
+            g_build_thread.detach();
+        reshade::unregister_addon(hModule);
+        g_ipc.close();
+        if (g_addon_mutex)
+        {
+            CloseHandle(g_addon_mutex);
+            g_addon_mutex = nullptr;
+        }
+        if (g_log_file)
+        {
+            fclose(g_log_file);
+            g_log_file = nullptr;
+        }
+    }
+    return TRUE;
+}
