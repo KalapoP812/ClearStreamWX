@@ -1474,7 +1474,7 @@ double wrap_unit_delta(double a, double b)
 }
 
 const char *detect_transform_divergence(const CbTransform &cur, const CbTransform &ref, double cur_lat, double cur_lon,
-                                        double ref_lat, double ref_lon, double u_tol = 0.05, double deg_tol = 0.35)
+                                        double ref_lat, double ref_lon, double u_tol = 0.004, double deg_tol = 0.04)
 {
     if (!ref.valid || !std::isfinite(ref_lat) || !std::isfinite(ref_lon))
         return "init";
@@ -1651,8 +1651,16 @@ void build_worker()
         const ULONGLONG now_ms = GetTickCount64();
         const uint64_t s_ver = g_settings_ver.load(std::memory_order_relaxed);
         const char *div_reason = detect_transform_divergence(cb, built_cb, grid_lat, grid_lon, built_lat, built_lon);
+        bool uv_moved = false;
+        if (div_reason == nullptr && built_cb.valid)
+        {
+            double cu = 0.0, cv = 0.0, bu = 0.0, bv = 0.0;
+            compute_uv_cam(cb, cu, cv);
+            compute_uv_cam(built_cb, bu, bv);
+            uv_moved = (wrap_unit_delta(cu, bu) >= 0.002 || wrap_unit_delta(cv, bv) >= 0.002);
+        }
         const bool moved = (div_reason == nullptr) &&
-                           (std::abs(grid_lat - built_lat) > 0.015 || std::abs(grid_lon - built_lon) > 0.015);
+                           (uv_moved || std::abs(grid_lat - built_lat) > 0.015 || std::abs(grid_lon - built_lon) > 0.015);
         const bool first_build = (g_staging_ready_seq.load(std::memory_order_relaxed) == 0);
         const bool settings_changed = (s_ver != built_settings_ver);
         const bool periodic = ((now_ms - last_build_ms) >= 15000ULL);
@@ -2095,7 +2103,7 @@ bool on_dispatch(reshade::api::command_list *cmd, uint32_t gx, uint32_t gy, uint
     const bool same_cb_bindings =
         (cb1.buf != 0 && cb2.buf != 0 && cb1.buf == g_last_read_cb1.buf && cb1.offset == g_last_read_cb1.offset &&
          cb2.buf == g_last_read_cb2.buf && cb2.offset == g_last_read_cb2.offset && g_last_read_cb.valid &&
-         (now_ms - g_last_cb_read_ms) < 8ULL);
+         (now_ms - g_last_cb_read_ms) < 2ULL);
     if (same_cb_bindings)
     {
         live_cb = g_last_read_cb;
