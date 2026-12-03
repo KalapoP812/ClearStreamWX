@@ -30,10 +30,12 @@ enum ControlId
     ID_LBL_BLEND = 110,
     ID_LBL_SMOOTH = 111,
     ID_LBL_STRUCTURE = 112,
-    ID_BTN_RESET = 113,
-    ID_BTN_DATA_DIR = 114,
-    ID_LBL_STATUS = 115,
-    ID_LBL_LOG = 116,
+    ID_SLD_VBLEED = 113,
+    ID_LBL_VBLEED = 114,
+    ID_BTN_RESET = 115,
+    ID_BTN_DATA_DIR = 116,
+    ID_LBL_STATUS = 117,
+    ID_LBL_LOG = 118,
     ID_TIMER_POLL = 1
 };
 
@@ -60,10 +62,12 @@ void sync_ui_from_settings(HWND hwnd)
     const int cb = static_cast<int>(std::lround(g_settings.cell_blend * 100.0f));
     const int sm = static_cast<int>(std::lround(g_settings.grid_smooth * 100.0f));
     const int cs = static_cast<int>(std::lround(g_settings.cloud_structure * 100.0f));
+    const int vb = static_cast<int>(std::lround(g_settings.vert_bleed * 100.0f));
     SendDlgItemMessageW(hwnd, ID_SLD_SCATTER, TBM_SETPOS, TRUE, sc);
     SendDlgItemMessageW(hwnd, ID_SLD_BLEND, TBM_SETPOS, TRUE, cb);
     SendDlgItemMessageW(hwnd, ID_SLD_SMOOTH, TBM_SETPOS, TRUE, sm);
     SendDlgItemMessageW(hwnd, ID_SLD_STRUCTURE, TBM_SETPOS, TRUE, cs);
+    SendDlgItemMessageW(hwnd, ID_SLD_VBLEED, TBM_SETPOS, TRUE, vb);
 
     wchar_t buf[32];
     swprintf(buf, 32, L"%d %%", sc);
@@ -74,6 +78,8 @@ void sync_ui_from_settings(HWND hwnd)
     SetDlgItemTextW(hwnd, ID_LBL_SMOOTH, buf);
     swprintf(buf, 32, L"%d %%", cs);
     SetDlgItemTextW(hwnd, ID_LBL_STRUCTURE, buf);
+    swprintf(buf, 32, L"%d %%", vb);
+    SetDlgItemTextW(hwnd, ID_LBL_VBLEED, buf);
 
     const BOOL dyn = g_settings.dynamic_clouds ? TRUE : FALSE;
     EnableWindow(GetDlgItem(hwnd, ID_CMB_PROVIDER), dyn);
@@ -84,6 +90,7 @@ void sync_ui_from_settings(HWND hwnd)
     EnableWindow(GetDlgItem(hwnd, ID_SLD_BLEND), dyn);
     EnableWindow(GetDlgItem(hwnd, ID_SLD_SMOOTH), dyn);
     EnableWindow(GetDlgItem(hwnd, ID_SLD_STRUCTURE), dyn);
+    EnableWindow(GetDlgItem(hwnd, ID_SLD_VBLEED), dyn);
 }
 
 void update_telemetry(HWND hwnd)
@@ -133,7 +140,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                                   CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
 
         int y = 16;
-        add_ctrl(hwnd, L"STATIC", L"ClearStream WX v0.1.1 — Live Weather Controller", SS_LEFT, 18, y, 440, 24, 0, g_bold_font);
+        add_ctrl(hwnd, L"STATIC", L"ClearStream WX v0.1.2 — Live Weather Controller", SS_LEFT, 18, y, 440, 24, 0, g_bold_font);
         y += 30;
         add_ctrl(hwnd, L"STATIC", L"Initializing...", SS_LEFT, 18, y, 440, 38, ID_LBL_STATUS);
         y += 46;
@@ -166,6 +173,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         add_slider(L"Cell blending:", ID_SLD_BLEND, ID_LBL_BLEND);
         add_slider(L"Grid smoothing:", ID_SLD_SMOOTH, ID_LBL_SMOOTH);
         add_slider(L"Cloud structure:", ID_SLD_STRUCTURE, ID_LBL_STRUCTURE);
+        add_slider(L"Vertical bleed:", ID_SLD_VBLEED, ID_LBL_VBLEED);
 
         y += 8;
         add_ctrl(hwnd, L"BUTTON", L"Reset Defaults", BS_PUSHBUTTON, 18, y, 130, 28, ID_BTN_RESET);
@@ -222,7 +230,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         HWND ctrl = reinterpret_cast<HWND>(lp);
         const int id = GetDlgCtrlID(ctrl);
-        if (id == ID_SLD_SCATTER || id == ID_SLD_BLEND || id == ID_SLD_SMOOTH || id == ID_SLD_STRUCTURE)
+        if (id == ID_SLD_SCATTER || id == ID_SLD_BLEND || id == ID_SLD_SMOOTH || id == ID_SLD_STRUCTURE ||
+            id == ID_SLD_VBLEED)
         {
             const int pos = static_cast<int>(SendMessageW(ctrl, TBM_GETPOS, 0, 0));
             if (id == ID_SLD_SCATTER)
@@ -231,8 +240,10 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 g_settings.cell_blend = pos * 0.01f;
             else if (id == ID_SLD_SMOOTH)
                 g_settings.grid_smooth = pos * 0.01f;
-            else
+            else if (id == ID_SLD_STRUCTURE)
                 g_settings.cloud_structure = pos * 0.01f;
+            else
+                g_settings.vert_bleed = pos * 0.01f;
             push_settings();
             sync_ui_from_settings(hwnd);
         }
@@ -285,9 +296,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow)
     wc.lpszClassName = L"ClearStreamWXWindow";
     RegisterClassExW(&wc);
 
-    RECT rc = { 0, 0, 480, 436 };
+    RECT rc = { 0, 0, 480, 470 };
     AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
-    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"ClearStream WX v0.1.1",
+    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"ClearStream WX v0.1.2",
                              WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT,
                              rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, hInst, nullptr);
     ShowWindow(g_hwnd, nShow);

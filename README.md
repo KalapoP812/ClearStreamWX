@@ -1,4 +1,4 @@
-# ClearStream WX (`v0.1.1` Beta)
+# ClearStream WX (`v0.1.2` Beta)
 
 Standalone **dynamic live weather cloud and precipitation injector** for **Microsoft Flight Simulator 2024**, powered by **NOAA GFS** and **DWD ICON**.
 
@@ -62,6 +62,7 @@ Standalone **dynamic live weather cloud and precipitation injector** for **Micro
    - **Cell blending (default `75%`):** Smooths transitions from one NWP grid cell to the next.
    - **Grid smoothing (default `30%`):** Applies spatial smoothing across grid cells to reduce blocky/"Minecraft" edges, especially in overcast conditions.
    - **Cloud structure (default `100%`):** Blends between raw NWP coverage (`0%`, scattered/popcorn clouds) and full mesoscale clustering (`100%`, coherent decks, bands, and gaps).
+   - **Vertical bleed (default `0%`):** Bleeds cloud density into adjacent vertical slices (`0%` = strict model thickness, up to `100%` = `1.0×` bleed) if you find some cloud layers look too thin.
 6. Logs and configuration are stored in `%LOCALAPPDATA%\ClearStreamWX\` (`clearstream.log` is cleared automatically on launch; click **Open Logs & Config Folder** in the app to open it).
 
 ---

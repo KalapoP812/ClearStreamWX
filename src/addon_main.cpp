@@ -1251,7 +1251,7 @@ inline float c_to_sky_fraction(float c)
 // Sample our N x N x 32 float weather grid at (lat_deg, lon_deg) and synthesize world-locked mesoscale
 // cloud cluster structure so MSFS renders coherent decks, bands, and gaps rather than uniform popcorn.
 void sample_grid(const uint8_t *table, double lat_deg, double lon_deg, float scatter, float cell_blend, float grid_smooth,
-                 float cloud_structure, float *out_31_c, float &out_rain_mmh)
+                 float cloud_structure, float vert_bleed, float *out_31_c, float &out_rain_mmh)
 {
     uint32_t hdr[4];
     float p0[4], p1[4];
@@ -1370,6 +1370,21 @@ void sample_grid(const uint8_t *table, double lat_deg, double lon_deg, float sca
             }
         }
         out_31_c[k] = raw_c + st * (struct_c - raw_c);
+    }
+    const float vb_amt = std::clamp(vert_bleed, 0.0f, 1.0f);
+    if (vb_amt > 0.0f)
+    {
+        float orig[31];
+        std::memcpy(orig, out_31_c, sizeof(orig));
+        for (int k = 0; k < 31; ++k)
+        {
+            float nb = 0.0f;
+            if (k > 0)
+                nb = std::max(nb, orig[k - 1] * vb_amt);
+            if (k < 30)
+                nb = std::max(nb, orig[k + 1] * vb_amt);
+            out_31_c[k] = std::max(orig[k], nb);
+        }
     }
 }
 
@@ -1587,7 +1602,7 @@ bool generate_weather_staging(const cswx::WeatherSettings &s, const CbTransform 
 
             float rain_mmh = 0.0f;
             sample_grid(grid_table.data(), pt_lat, pt_lon, s.scatter, s.cell_blend, s.grid_smooth, s.cloud_structure,
-                        slice_c, rain_mmh);
+                        s.vert_bleed, slice_c, rain_mmh);
 
             for (int z = 0; z < 31; ++z)
             {
@@ -2383,9 +2398,9 @@ bool on_dispatch(reshade::api::command_list *cmd, uint32_t gx, uint32_t gy, uint
 }
 } // namespace
 
-extern "C" __declspec(dllexport) const char *NAME = "ClearStream WX v0.1.1";
+extern "C" __declspec(dllexport) const char *NAME = "ClearStream WX v0.1.2";
 extern "C" __declspec(dllexport) const char *DESCRIPTION =
-    "Standalone NOAA GFS and DWD ICON Live Weather injector for MSFS 2024 (v0.1.1 beta)";
+    "Standalone NOAA GFS and DWD ICON Live Weather injector for MSFS 2024 (v0.1.2 beta)";
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
 {
@@ -2404,7 +2419,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
             g_last_seq = 1;
             g_dyn_enabled.store(g_settings.dynamic_clouds, std::memory_order_relaxed);
         }
-        log_msg("ClearStream WX v0.1.1 loaded");
+        log_msg("ClearStream WX v0.1.2 loaded");
 
         auto provider_log = [](const std::string &m) {
             log_msg("%s", m.c_str());
