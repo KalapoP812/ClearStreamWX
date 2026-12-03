@@ -17,7 +17,7 @@ constexpr size_t kMaxGridTableBytes = 64 + static_cast<size_t>(kMaxGridN) * kMax
 
 constexpr wchar_t kIpcMappingName[] = L"Local\\ClearStreamWX_IPC_v1";
 constexpr uint32_t kIpcMagic = 0x58575343u;  // 'CSWX'
-constexpr uint32_t kIpcVersion = 2;
+constexpr uint32_t kIpcVersion = 3;
 
 enum class Provider : uint32_t
 {
@@ -31,9 +31,10 @@ struct WeatherSettings
     Provider provider = Provider::NoaaGfs;
     bool icon_eu = true;
     bool historical = false;
-    float scatter = 0.5f;
+    float scatter = 1.0f;
     float cell_blend = 0.75f;
-    float grid_smooth = 0.0f;
+    float grid_smooth = 0.30f;
+    float cloud_structure = 1.0f;
 };
 
 // Shared memory layout between ClearStreamWX.addon64 and ClearStreamWX.exe.
@@ -49,6 +50,7 @@ struct SharedState
     float scatter;
     float cell_blend;
     float grid_smooth;
+    float cloud_structure;
 
     // Telemetry updated by ClearStreamWX.addon64 for the UI & live map
     uint32_t sim_connected;

@@ -83,6 +83,8 @@ inline WeatherSettings load_settings_ini()
                 s.cell_blend = std::clamp(f, 0.0f, 1.0f);
             else if (key == "grid_smooth")
                 s.grid_smooth = std::clamp(f, 0.0f, 1.0f);
+            else if (key == "cloud_structure")
+                s.cloud_structure = std::clamp(f, 0.0f, 1.0f);
         }
         catch (...)
         {
@@ -104,6 +106,7 @@ inline bool save_settings_ini(const WeatherSettings &s)
     out << "scatter = " << s.scatter << "\n";
     out << "cell_blend = " << s.cell_blend << "\n";
     out << "grid_smooth = " << s.grid_smooth << "\n";
+    out << "cloud_structure = " << s.cloud_structure << "\n";
     return out.good();
 }
 
@@ -171,6 +174,7 @@ public:
         view_->scatter = s.scatter;
         view_->cell_blend = s.cell_blend;
         view_->grid_smooth = s.grid_smooth;
+        view_->cloud_structure = s.cloud_structure;
         view_->settings_seq = seq_override ? seq_override : (view_->settings_seq + 1);
     }
 
@@ -186,6 +190,7 @@ public:
         s.scatter = std::clamp(view_->scatter, 0.0f, 1.0f);
         s.cell_blend = std::clamp(view_->cell_blend, 0.0f, 1.0f);
         s.grid_smooth = std::clamp(view_->grid_smooth, 0.0f, 1.0f);
+        s.cloud_structure = std::clamp(view_->cloud_structure, 0.0f, 1.0f);
         return s;
     }
 

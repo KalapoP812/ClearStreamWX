@@ -138,9 +138,10 @@ void sync_ipc()
             g_settings_ver.fetch_add(1, std::memory_order_relaxed);
             update_tracking_cb();
             changed = true;
-            log_msg("settings updated: dyn=%d prov=%u eu=%d hist=%d scatter=%.2f blend=%.2f smooth=%.2f",
+            log_msg("settings updated: dyn=%d prov=%u eu=%d hist=%d scatter=%.2f blend=%.2f smooth=%.2f struct=%.2f",
                     g_settings.dynamic_clouds, static_cast<unsigned>(g_settings.provider), g_settings.icon_eu,
-                    g_settings.historical, g_settings.scatter, g_settings.cell_blend, g_settings.grid_smooth);
+                    g_settings.historical, g_settings.scatter, g_settings.cell_blend, g_settings.grid_smooth,
+                    g_settings.cloud_structure);
         }
 
         st->sim_connected = g_sim_connected.load(std::memory_order_relaxed) ? 1u : 0u;
@@ -1243,7 +1244,7 @@ inline float c_to_sky_fraction(float c)
 // Sample our N x N x 32 float weather grid at (lat_deg, lon_deg) and synthesize world-locked mesoscale
 // cloud cluster structure so MSFS renders coherent decks, bands, and gaps rather than uniform popcorn.
 void sample_grid(const uint8_t *table, double lat_deg, double lon_deg, float scatter, float cell_blend, float grid_smooth,
-                 float *out_31_c, float &out_rain_mmh)
+                 float cloud_structure, float *out_31_c, float &out_rain_mmh)
 {
     uint32_t hdr[4];
     float p0[4], p1[4];
@@ -1292,31 +1293,37 @@ void sample_grid(const uint8_t *table, double lat_deg, double lon_deg, float sca
     const float *c01 = cells + (iy1 * gn + ix0) * cswx::kGridCellFloats;
     const float *c11 = cells + (iy1 * gn + ix1) * cswx::kGridCellFloats;
 
-    // World-locked 3-octave mesoscale structure in km (~48 km frontal bands, ~20 km decks, ~9 km convective cells).
-    // Uses cos(lat) at local column latitude and wrapped lon so patterns never crawl as the camera moves.
-    const double cos_l = std::max(0.2, std::cos(lat_deg / kRadToDeg));
-    const double km_n = lat_deg * 111.12;
-    const double km_e = lon_deg * 111.12 * cos_l;
-    const float n1 = value_noise_2d(km_e * (1.0 / 48.0), km_n * (1.0 / 48.0));
-    const float n2 = value_noise_2d((0.8 * km_e - 0.6 * km_n) * (1.0 / 20.0) + 17.3,
-                                    (0.6 * km_e + 0.8 * km_n) * (1.0 / 20.0) + 31.7);
-    const float n3 = value_noise_2d((0.6 * km_e + 0.8 * km_n) * (1.0 / 9.0) + 53.1,
-                                    (-0.8 * km_e + 0.6 * km_n) * (1.0 / 9.0) + 11.9);
+    const float st = std::clamp(cloud_structure, 0.0f, 1.0f);
+    float meso = 0.5f;
+    if (st > 0.0f)
+    {
+        // World-locked 3-octave mesoscale structure in km (~48 km frontal bands, ~20 km decks, ~9 km convective cells).
+        // Uses cos(lat) at local column latitude and wrapped lon so patterns never crawl as the camera moves.
+        const double cos_l = std::max(0.2, std::cos(lat_deg / kRadToDeg));
+        const double km_n = lat_deg * 111.12;
+        const double km_e = lon_deg * 111.12 * cos_l;
+        const float n1 = value_noise_2d(km_e * (1.0 / 48.0), km_n * (1.0 / 48.0));
+        const float n2 = value_noise_2d((0.8 * km_e - 0.6 * km_n) * (1.0 / 20.0) + 17.3,
+                                        (0.6 * km_e + 0.8 * km_n) * (1.0 / 20.0) + 31.7);
+        const float n3 = value_noise_2d((0.6 * km_e + 0.8 * km_n) * (1.0 / 9.0) + 53.1,
+                                        (-0.8 * km_e + 0.6 * km_n) * (1.0 / 9.0) + 11.9);
 
-    const float sc = std::clamp(scatter, 0.0f, 1.0f);
-    const float w1 = 0.65f * (1.0f - sc) + 0.15f * sc;
-    const float w2 = 0.25f * (1.0f - sc) + 0.35f * sc;
-    const float w3 = 0.10f * (1.0f - sc) + 0.50f * sc;
-    const float w_sum = w1 + w2 + w3;
-    const float raw = (w1 * n1 + w2 * n2 + w3 * n3) / w_sum;
-    const float w_std = std::sqrt(w1 * w1 + w2 * w2 + w3 * w3) / w_sum;
-    const float meso = std::clamp((raw - 0.5f) / (0.68f * w_std) + 0.5f, 0.0f, 1.0f);
+        const float sc = std::clamp(scatter, 0.0f, 1.0f);
+        const float w1 = 0.65f * (1.0f - sc) + 0.15f * sc;
+        const float w2 = 0.25f * (1.0f - sc) + 0.35f * sc;
+        const float w3 = 0.10f * (1.0f - sc) + 0.50f * sc;
+        const float w_sum = w1 + w2 + w3;
+        const float raw = (w1 * n1 + w2 * n2 + w3 * n3) / w_sum;
+        const float w_std = std::sqrt(w1 * w1 + w2 * w2 + w3 * w3) / w_sum;
+        meso = std::clamp((raw - 0.5f) / (0.68f * w_std) + 0.5f, 0.0f, 1.0f);
+    }
 
     const float r0 = c00[31] + fx * (c10[31] - c00[31]);
     const float r1 = c01[31] + fx * (c11[31] - c01[31]);
     const float rb0 = r0 + fy * (r1 - r0);
     const float rb = std::min(rb0 + 0.025f * rb0 * rb0, 150.0f);
-    out_rain_mmh = rb * (0.65f + 0.85f * meso);
+    const float rain_struct = rb * (0.65f + 0.85f * meso);
+    out_rain_mmh = rb + st * (rain_struct - rb);
     const float rain_boost = std::min(out_rain_mmh * 0.008f, 0.06f);
 
     for (int k = 0; k < 31; ++k)
@@ -1329,25 +1336,33 @@ void sample_grid(const uint8_t *table, double lat_deg, double lon_deg, float sca
             out_31_c[k] = 0.0f;
             continue;
         }
+        const float raw_c = std::min(vb + rain_boost, 0.99f);
+        if (st <= 0.0f)
+        {
+            out_31_c[k] = raw_c;
+            continue;
+        }
+
         const float f_sky = c_to_sky_fraction(vb);
+        float struct_c = 0.0f;
         if (f_sky >= 0.92f)
         {
-            out_31_c[k] = std::clamp(vb + 0.04f * (meso - 0.35f) + rain_boost, 0.90f, 1.0f);
-            continue;
+            struct_c = std::clamp(vb + 0.04f * (meso - 0.35f) + rain_boost, 0.90f, 1.0f);
         }
-        // Threshold by sky cover fraction so broken/scattered clouds form coherent decks & bands with clean gaps
-        const float thresh = 1.0f - f_sky;
-        const float t = std::clamp((meso - thresh + 0.06f) / 0.22f, 0.0f, 1.0f);
-        if (t <= 0.0f)
+        else
         {
-            out_31_c[k] = 0.0f;
-            continue;
+            // Threshold by sky cover fraction so broken/scattered clouds form coherent decks & bands with clean gaps
+            const float thresh = 1.0f - f_sky;
+            const float t = std::clamp((meso - thresh + 0.06f) / 0.22f, 0.0f, 1.0f);
+            if (t > 0.0f)
+            {
+                const float ts = t * t * (3.0f - 2.0f * t);
+                const float core_min = 0.45f + 0.30f * f_sky;
+                const float core_max = std::clamp(0.86f + 0.11f * f_sky, 0.86f, 0.97f);
+                struct_c = std::min(core_min + (core_max - core_min) * ts + rain_boost, 0.99f);
+            }
         }
-        const float ts = t * t * (3.0f - 2.0f * t);
-        const float core_min = 0.45f + 0.30f * f_sky;
-        const float core_max = std::clamp(0.86f + 0.11f * f_sky, 0.86f, 0.97f);
-        const float cv = core_min + (core_max - core_min) * ts + rain_boost;
-        out_31_c[k] = std::min(cv, 0.99f);
+        out_31_c[k] = raw_c + st * (struct_c - raw_c);
     }
 }
 
@@ -1564,7 +1579,8 @@ bool generate_weather_staging(const cswx::WeatherSettings &s, const CbTransform 
             }
 
             float rain_mmh = 0.0f;
-            sample_grid(grid_table.data(), pt_lat, pt_lon, s.scatter, s.cell_blend, s.grid_smooth, slice_c, rain_mmh);
+            sample_grid(grid_table.data(), pt_lat, pt_lon, s.scatter, s.cell_blend, s.grid_smooth, s.cloud_structure,
+                        slice_c, rain_mmh);
 
             for (int z = 0; z < 31; ++z)
             {
@@ -2341,9 +2357,9 @@ bool on_dispatch(reshade::api::command_list *cmd, uint32_t gx, uint32_t gy, uint
 }
 } // namespace
 
-extern "C" __declspec(dllexport) const char *NAME = "ClearStream WX v0.1";
+extern "C" __declspec(dllexport) const char *NAME = "ClearStream WX v0.1.1";
 extern "C" __declspec(dllexport) const char *DESCRIPTION =
-    "Standalone NOAA GFS and DWD ICON Live Weather injector for MSFS 2024 (v0.1 beta)";
+    "Standalone NOAA GFS and DWD ICON Live Weather injector for MSFS 2024 (v0.1.1 beta)";
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
 {
@@ -2362,7 +2378,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
             g_last_seq = 1;
             g_dyn_enabled.store(g_settings.dynamic_clouds, std::memory_order_relaxed);
         }
-        log_msg("ClearStream WX v0.1 loaded");
+        log_msg("ClearStream WX v0.1.1 loaded");
 
         auto provider_log = [](const std::string &m) {
             log_msg("%s", m.c_str());

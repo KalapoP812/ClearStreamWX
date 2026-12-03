@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ClearStreamWX VERSION 0.1.0 LANGUAGES C CXX)
+project(ClearStreamWX VERSION 0.1.1 LANGUAGES C CXX)
 
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(BUILD_CODEC OFF CACHE BOOL "" FORCE)
