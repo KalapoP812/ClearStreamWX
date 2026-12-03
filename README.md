@@ -1,28 +1,24 @@
 # ClearStream WX (`v0.1` Beta)
 
-Standalone **dynamic live weather cloud and precipitation injector** for **Microsoft Flight Simulator 2024** (DirectX 12), powered by **NOAA GFS** and **DWD ICON**.
-
-The name **ClearStream WX** comes from the idea: *"Evokes smooth, uninterrupted weather transitions."*
-
-> [!NOTE]
-> **AI-Assisted Development:** This project was built with AI assistance and would likely not have been possible without it.
+Standalone **dynamic live weather cloud and precipitation injector** for **Microsoft Flight Simulator 2024**, powered by **NOAA GFS** and **DWD ICON**.
 
 > [!IMPORTANT]
 > **True Dynamic Weather — Not a Global Preset**
-> ClearStream WX does **not** apply a static global weather preset. It downloads real-world Numerical Weather Prediction (NWP) 3D model grids and continuously generates spatially varying `256×256×32` cloud volume maps and `256×256` surface precipitation maps locked to real-world coordinates around your aircraft as you fly, slew, or advance time.
+> ClearStream WX does **not** apply a static global weather preset. It downloads real-world Numerical Weather Prediction (NWP) 3D model grids and continuously generates spatially varying `256×256×32` cloud volume maps and `256×256` surface precipitation maps locked to real-world coordinates around your aircraft as you fly.
 
 > [!WARNING]
 > **Beta Software (`v0.1`)**
 > ClearStream WX is in early **beta** and may still contain bugs or rough edges:
 > - **DWD ICON** downloads large icosahedral coordinate/height tables and multi-level GRIB2 grids on startup or region switches, so **ICON takes noticeably longer to initialize** than NOAA GFS (especially on first load or when switching into ICON-EU).
-> - Some edge cases during rapid teleports, weather transitions, or simulator updates may still occur. Check `%LOCALAPPDATA%\ClearStreamWX\clearstream.log` if anything looks off.
+> - Some edge cases during rapid movements, weather transitions, or simulator updates may still occur. Check `%LOCALAPPDATA%\ClearStreamWX\clearstream.log` if anything looks off.
 
+> [!NOTE]
+> Sometimes the simulator's weather engine may not immediately reflect the real world weather conditions. This is **not a bug in ClearStream WX**; both NOAA GFS and DWD ICON are **forecast models** that may differ from the current observed weather. ClearStream WX will always display the latest forecast data available from the selected provider.
 ---
 
 ## Key Features
 
-- **Shader-Clean Injection:** Injects directly into MSFS 2024's weather-map GPU textures via ReShade's D3D12 Add-on API without modifying or patching game shaders (compatible with shader/atmosphere mods).
-- **Session-Aware:** Only activates while you are spawned into an aircraft in a live flight session; stays standby in the Main Menu, World Map, Hangar, and Loading screens.
+- **Shader-Clean Injection:** Injects directly into MSFS 2024's weather-map GPU textures via ReShade's D3D12 Add-on API without modifying or patching game shaders.
 - **Instant Restore:** Toggling dynamic injection off (or leaving a flight session) restores MSFS 2024's stock live weather maps from GPU backup.
 - **Live & Historical Time:** Supports real-time forecasts as well as **24h Historical Weather** synced to the simulator's UTC clock (`ZULU TIME`).
 
@@ -44,7 +40,7 @@ The name **ClearStream WX** comes from the idea: *"Evokes smooth, uninterrupted 
 ## Installation
 
 1. **Install ReShade (with Add-on Support):**
-   - Download **ReShade with full add-on support** from [reshade.me](https://reshade.me/) and install it for **Microsoft Flight Simulator 2024** using **DirectX 12**.
+   - Download **ReShade with full add-on support** from [reshade.me](https://reshade.me/) and install it for **Microsoft Flight Simulator 2024**.
 2. **Copy ClearStream WX Files:**
    - Place `ClearStreamWX.addon64` in your MSFS 2024 executable folder (the same directory as ReShade's `dxgi.dll`).
    - Place `ClearStreamWX.exe` in any folder you prefer (no installation required).
@@ -95,12 +91,13 @@ Outputs are written to `build\ClearStreamWX.addon64` and `build\ClearStreamWX.ex
 
 ---
 
-## Credits & Data Attribution
+## About & Credits
 
-- **DWD ICON / ICON-EU:** Weather data provided by **Deutscher Wetterdienst (DWD)** ([opendata.dwd.de](https://opendata.dwd.de/)) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
-- **NOAA GFS:** Global Forecast System GRIB2 data via **NOAA** / AWS Open Data (`noaa-gfs-bdp-pds`).
-- **ReShade:** Add-on API for D3D12 resource & descriptor hooking.
-- **Third-Party Libraries:** `openjpeg`, `bzip2`, and `libaec` for GRIB2 decoding.
+- **Origin:** The name **ClearStream WX** comes from the goal of creating a weather add-on with **smooth, uninterrupted weather transitions**.
+- **Development:** This project was developed with the help of AI.
+- **Weather Data Attribution:**
+  - **DWD ICON / ICON-EU:** Weather model data provided by **Deutscher Wetterdienst (DWD)** ([opendata.dwd.de](https://opendata.dwd.de/)) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+  - **NOAA GFS:** Global Forecast System data provided by **NOAA / NCEP** via AWS Open Data.
 
 ---
 
