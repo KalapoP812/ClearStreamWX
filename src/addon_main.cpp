@@ -253,6 +253,7 @@ void set_session_active_state(bool active, const char *why, int cam, double lat,
         g_redirect_backups.store(false, std::memory_order_release);
         g_cb_lat.store(NAN, std::memory_order_relaxed);
         g_cb_lon.store(NAN, std::memory_order_relaxed);
+        g_active_grid_n.store(0, std::memory_order_relaxed);
         log_msg("intent [session]: left flight session (%s, cam=%d); ClearStream standby", why, cam);
     }
     update_tracking_cb();
@@ -280,7 +281,8 @@ void CALLBACK sim_dispatch_cb(SIMCONNECT_RECV *pData, DWORD, void *)
             const int prev_cam = g_sim_cam_state.exchange(cam, std::memory_order_relaxed);
             const bool valid_coords = std::isfinite(t->lat_deg) && std::isfinite(t->lon_deg) &&
                                       (std::abs(t->lat_deg) > 1e-4 || std::abs(t->lon_deg) > 1e-4);
-            const bool in_flight_cam = !is_menu_camera_state(cam);
+            const bool in_flight_cam = !is_menu_camera_state(cam) &&
+                                       !(cam == 35 && !g_session_active.load(std::memory_order_relaxed));
             if (in_flight_cam && valid_coords)
                 g_sim_flight_is_menu = false;
 
@@ -450,7 +452,7 @@ std::mutex g_gpu_mutex;
 std::unordered_map<uint64_t, uint64_t> g_view_to_res;
 std::unordered_map<uint64_t, reshade::api::resource_desc> g_res_descs;
 std::unordered_map<uint64_t, std::unordered_map<uint32_t, DescriptorEntry>> g_heap_slots;
-std::unordered_map<uint64_t, CmdState> g_cmd_states;
+thread_local std::unordered_map<uint64_t, CmdState> tl_cmd_states;
 
 // Lightweight CBV tracking (paged bitmask array for O(1) lookup, zero per-slot allocations)
 struct CbHeapPage
@@ -656,6 +658,8 @@ void on_destroy_pipeline(reshade::api::device *, reshade::api::pipeline pso)
 
 void on_init_device(reshade::api::device *dev)
 {
+    if (dev->get_api() != reshade::api::device_api::d3d12)
+        return;
     const std::lock_guard lock(g_gpu_mutex);
     if (g_upload_buf.handle == 0)
     {
@@ -671,7 +675,7 @@ void on_init_device(reshade::api::device *dev)
             log_msg("WARNING: failed to create GPU upload buffer");
         }
     }
-    if (g_cb_readback.handle == 0)
+    if (dev == g_upload_dev && g_cb_readback.handle == 0)
     {
         reshade::api::resource_desc rdesc(kCbReadbackBytes, reshade::api::memory_heap::readback,
                                           reshade::api::resource_usage::copy_dest);
@@ -682,6 +686,8 @@ void on_init_device(reshade::api::device *dev)
 
 void on_destroy_device(reshade::api::device *dev)
 {
+    if (dev != g_upload_dev)
+        return;
     {
         const std::lock_guard lock(g_pso_mutex);
         g_cloud_psos.clear();
@@ -759,8 +765,10 @@ void on_destroy_device(reshade::api::device *dev)
     g_view_to_res.clear();
     g_res_descs.clear();
     g_heap_slots.clear();
-    g_cmd_states.clear();
+    tl_cmd_states.clear();
+    g_active_grid_n.store(0, std::memory_order_relaxed);
     g_hook_active.store(false, std::memory_order_relaxed);
+    log_msg("primary D3D12 device destroyed, ClearStream state reset");
 }
 
 void on_destroy_resource(reshade::api::device *dev, reshade::api::resource res)
@@ -892,9 +900,7 @@ bool is_weather_candidate_desc(const reshade::api::resource_desc &desc)
     if (desc.type == reshade::api::resource_type::texture_3d)
         return desc.texture.width == 256 && desc.texture.height == 256 && desc.texture.depth_or_layers == 32;
     if (desc.type == reshade::api::resource_type::texture_2d)
-        return desc.texture.width == 256 && desc.texture.height == 256 &&
-               (desc.texture.format == reshade::api::format::r16_float ||
-                desc.texture.format == reshade::api::format::r32_float);
+        return desc.texture.width == 256 && desc.texture.height == 256;
     return false;
 }
 
@@ -949,6 +955,8 @@ bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, cons
     const bool captured = g_capture_done.load(std::memory_order_relaxed);
     if (captured)
     {
+        if (!g_tracking_cb.load(std::memory_order_relaxed))
+            return false;
         bool any_cb = false;
         for (uint32_t i = 0; i < count; ++i)
         {
@@ -985,16 +993,17 @@ bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, cons
                     tbl.set(base_off + k, { br[k].buffer.handle, br[k].offset, br[k].size });
             }
         }
-        if (!captured)
+        else if (!captured)
         {
             const std::lock_guard lock(g_gpu_mutex);
-            auto &slots = g_heap_slots[heap.handle];
+            if (g_view_to_res.empty())
+                continue;
             for (uint32_t k = 0; k < u.count; ++k)
             {
                 DescriptorEntry e{};
                 write_descriptor_entry(u.type, u.descriptors, k, e);
-                if (is_cb || (e.view_or_buf != 0 && g_view_to_res.find(e.view_or_buf) != g_view_to_res.end()))
-                    slots[base_off + k] = e;
+                if (e.view_or_buf != 0 && g_view_to_res.find(e.view_or_buf) != g_view_to_res.end())
+                    g_heap_slots[heap.handle][base_off + k] = e;
             }
         }
     }
@@ -1148,8 +1157,7 @@ void on_bind_descriptor_tables(reshade::api::command_list *cmd, reshade::api::sh
         if (!g_session_active.load(std::memory_order_relaxed))
             return;
         reshade::api::device *dev = cmd->get_device();
-        const std::lock_guard lock(g_gpu_mutex);
-        CmdState &cs = g_cmd_states[cmd->get_native()];
+        CmdState &cs = tl_cmd_states[cmd->get_native()];
         cs.compute_layout = layout;
         for (uint32_t i = 0; i < count; ++i)
         {
@@ -1190,11 +1198,10 @@ void on_push_descriptors(reshade::api::command_list *cmd, reshade::api::shader_s
                          reshade::api::pipeline_layout layout, uint32_t param,
                          const reshade::api::descriptor_table_update &u)
 {
-    if (g_capture_done.load(std::memory_order_relaxed) ||
+    if (g_capture_done.load(std::memory_order_relaxed) || !g_session_active.load(std::memory_order_relaxed) ||
         (stages & reshade::api::shader_stage::compute) != reshade::api::shader_stage::compute)
         return;
-    const std::lock_guard lock(g_gpu_mutex);
-    CmdState &cs = g_cmd_states[cmd->get_native()];
+    CmdState &cs = tl_cmd_states[cmd->get_native()];
     cs.compute_layout = layout;
     auto &vec = cs.pushed[param];
     if (vec.size() < u.binding + u.count)
@@ -1882,8 +1889,8 @@ bool on_dispatch(reshade::api::command_list *cmd, uint32_t gx, uint32_t gy, uint
         const std::lock_guard lock(g_gpu_mutex);
         if (g_upload_buf.handle == 0 || g_upload_dev != cmd->get_device())
             return false;
-        auto it = g_cmd_states.find(cmd_native);
-        if (it == g_cmd_states.end())
+        auto it = tl_cmd_states.find(cmd_native);
+        if (it == tl_cmd_states.end())
         {
             log_msg("ch_cloudDensity dispatch (%ux%ux%u): no cmd descriptor state yet", gx, gy, gz);
             return false;
@@ -1927,31 +1934,41 @@ bool on_dispatch(reshade::api::command_list *cmd, uint32_t gx, uint32_t gy, uint
         for (const auto &[param, slot] : it->second.tables)
         {
             const auto hit = g_heap_slots.find(slot.heap);
-            if (hit == g_heap_slots.end())
-                continue;
-            for (uint32_t k = 0; k < 64; ++k)
+            if (hit != g_heap_slots.end())
             {
-                const auto eit = hit->second.find(slot.offset + k);
-                if (eit == hit->second.end())
-                    continue;
-                inspect_srv(eit->second, param, k);
-                if (param == 2 && k < 16 && is_cb_descriptor(eit->second.type) && eit->second.view_or_buf != 0)
+                for (uint32_t k = 0; k < 64; ++k)
                 {
-                    const CbBinding b{ eit->second.view_or_buf, eit->second.buf_offset, eit->second.buf_size };
-                    log_msg("ch_cloudDensity CB slot param=%u idx=%u buf=0x%llx off=%llu size=%llu", param, k,
-                            static_cast<unsigned long long>(b.buf), static_cast<unsigned long long>(b.offset),
-                            static_cast<unsigned long long>(b.size));
-                    if (k == 1 && (b.size >= 4608 || b.size == UINT64_MAX))
+                    const auto eit = hit->second.find(slot.offset + k);
+                    if (eit != hit->second.end())
+                        inspect_srv(eit->second, param, k);
+                }
+            }
+            if (param == 2)
+            {
+                const std::lock_guard cblock(g_cb_mutex);
+                const auto cbhit = g_cb_heap_slots.find(slot.heap);
+                if (cbhit != g_cb_heap_slots.end())
+                {
+                    for (uint32_t k = 0; k < 16; ++k)
                     {
-                        cb_param = param;
-                        cb1_slot = k;
-                        cb1_found = b;
-                    }
-                    else if (k == 2 && (b.size >= 128 || b.size == UINT64_MAX))
-                    {
-                        cb_param = param;
-                        cb2_slot = k;
-                        cb2_found = b;
+                        CbBinding b{};
+                        if (!cbhit->second.get(slot.offset + k, b))
+                            continue;
+                        log_msg("ch_cloudDensity CB slot param=%u idx=%u buf=0x%llx off=%llu size=%llu", param, k,
+                                static_cast<unsigned long long>(b.buf), static_cast<unsigned long long>(b.offset),
+                                static_cast<unsigned long long>(b.size));
+                        if (k == 1 && (b.size >= 4608 || b.size == UINT64_MAX))
+                        {
+                            cb_param = param;
+                            cb1_slot = k;
+                            cb1_found = b;
+                        }
+                        else if (k == 2 && (b.size >= 128 || b.size == UINT64_MAX))
+                        {
+                            cb_param = param;
+                            cb2_slot = k;
+                            cb2_found = b;
+                        }
                     }
                 }
             }
@@ -2015,6 +2032,7 @@ bool on_dispatch(reshade::api::command_list *cmd, uint32_t gx, uint32_t gy, uint
 
         ensure_backup_textures(cmd->get_device());
         g_capture_done.store(true, std::memory_order_release);
+        tl_cmd_states.clear();
         g_hook_active.store(session_on, std::memory_order_relaxed);
         update_tracking_cb();
         log_msg("captured weather maps cleanly: t5/t6 fmt=%u rain fmt=%u cb_param=%u (cb1=%u cb2=%u)",
