@@ -378,13 +378,49 @@ void sim_worker()
             const bool use_gfs = session_on && s.dynamic_clouds && (s.provider == cswx::Provider::NoaaGfs);
             const bool use_icon = session_on && s.dynamic_clouds && (s.provider == cswx::Provider::DwdIcon);
 
-            noaa_gfs::set_params(s.scatter, s.cell_blend, s.grid_smooth);
-            noaa_gfs::set_time(utc, s.historical);
-            noaa_gfs::set_active(use_gfs);
+            static bool prev_init = false;
+            static bool prev_gfs = false, prev_icon = false, prev_eu = false, prev_hist = false;
+            static float prev_sc = -1.0f, prev_cb = -1.0f, prev_gs = -1.0f;
+            static int64_t prev_utc = -2;
+            static double prev_lat = NAN, prev_lon = NAN;
 
-            dwd_icon::set_params(s.scatter, s.cell_blend, s.grid_smooth);
-            dwd_icon::set_time(utc, s.historical);
-            dwd_icon::set_active(use_icon, s.icon_eu, use_lat, use_lon);
+            const bool params_changed = !prev_init || prev_sc != s.scatter || prev_cb != s.cell_blend ||
+                                        prev_gs != s.grid_smooth;
+            const bool time_changed = !prev_init || prev_hist != s.historical || prev_utc != utc;
+            const bool pos_changed = !prev_init || prev_eu != s.icon_eu ||
+                                     (std::isfinite(use_lat) != std::isfinite(prev_lat)) ||
+                                     (std::isfinite(use_lat) && (std::abs(use_lat - prev_lat) > 1e-4 ||
+                                                                 std::abs(use_lon - prev_lon) > 1e-4));
+
+            if (params_changed)
+            {
+                noaa_gfs::set_params(s.scatter, s.cell_blend, s.grid_smooth);
+                dwd_icon::set_params(s.scatter, s.cell_blend, s.grid_smooth);
+                prev_sc = s.scatter;
+                prev_cb = s.cell_blend;
+                prev_gs = s.grid_smooth;
+            }
+            if (time_changed)
+            {
+                noaa_gfs::set_time(utc, s.historical);
+                dwd_icon::set_time(utc, s.historical);
+                prev_hist = s.historical;
+                prev_utc = utc;
+            }
+            if (!prev_init || prev_gfs != use_gfs)
+            {
+                noaa_gfs::set_active(use_gfs);
+                prev_gfs = use_gfs;
+            }
+            if (!prev_init || prev_icon != use_icon || pos_changed)
+            {
+                dwd_icon::set_active(use_icon, s.icon_eu, use_lat, use_lon);
+                prev_icon = use_icon;
+                prev_eu = s.icon_eu;
+                prev_lat = use_lat;
+                prev_lon = use_lon;
+            }
+            prev_init = true;
 
             Sleep(100);
         }
@@ -419,7 +455,6 @@ struct CmdState
     reshade::api::pipeline compute_pso = {0};
     reshade::api::pipeline_layout compute_layout = {0};
     std::unordered_map<uint32_t, BoundSlot> tables;
-    std::unordered_map<uint32_t, std::vector<DescriptorEntry>> pushed;
 };
 
 struct CbBinding
@@ -491,6 +526,34 @@ struct CbHeapTable
         out = pg->slots[si];
         return out.buf != 0;
     }
+
+    bool has_any_in_range(uint32_t start, uint32_t count) const
+    {
+        uint32_t pos = start;
+        const uint32_t end = start + count;
+        while (pos < end)
+        {
+            const uint32_t pi = pos >> 10;
+            if (pi >= pages.size())
+                return false;
+            const CbHeapPage *pg = pages[pi].get();
+            const uint32_t page_end = std::min(end, (pi + 1u) << 10);
+            if (!pg)
+            {
+                pos = page_end;
+                continue;
+            }
+            const uint32_t w = (pos & 1023u) >> 6;
+            const uint32_t bit_lo = pos & 63u;
+            const uint32_t word_end = std::min(page_end, (pos & ~63u) + 64u);
+            const uint32_t nbits = word_end - pos;
+            const uint64_t mask = (nbits >= 64u) ? (~0ULL << bit_lo) : (((1ULL << nbits) - 1ULL) << bit_lo);
+            if ((pg->present[w] & mask) != 0)
+                return true;
+            pos = word_end;
+        }
+        return false;
+    }
 };
 
 struct TlCmdTable
@@ -508,12 +571,23 @@ std::atomic<uint32_t> g_cb_heap_count{0};
 std::unordered_map<uint64_t, CbHeapTable> g_cb_heap_slots;
 std::unordered_map<uint64_t, BoundSlot> g_cmd_cb_table;
 uint32_t g_cb_table_param = UINT32_MAX;
-uint32_t g_cb1_slot = UINT32_MAX;  // Global (4800 B)
-uint32_t g_cb2_slot = UINT32_MAX;  // PostProcess (832 B)
+uint32_t g_cb1_slot = UINT32_MAX;  // Global (4864 B)
+uint32_t g_cb2_slot = UINT32_MAX;  // PostProcess (256 B)
+std::atomic<uint64_t> g_cb1_expected_size{0};
+std::atomic<uint64_t> g_cb2_expected_size{0};
 CbBinding g_last_cb1{};
 CbBinding g_last_cb2{};
 bool g_cb1_needs_barrier = false;
 bool g_cb2_needs_barrier = false;
+
+bool matches_target_cb_size(uint64_t sz, uint64_t s1, uint64_t s2)
+{
+    if (sz == UINT64_MAX)
+        return true;
+    if (s1 == 0 || s2 == 0)
+        return true;
+    return sz == s1 || sz == s2;
+}
 
 bool is_cb_descriptor(reshade::api::descriptor_type t)
 {
@@ -705,6 +779,8 @@ void on_destroy_device(reshade::api::device *dev)
         g_cb_table_param = UINT32_MAX;
         g_cb1_slot = UINT32_MAX;
         g_cb2_slot = UINT32_MAX;
+        g_cb1_expected_size.store(0, std::memory_order_relaxed);
+        g_cb2_expected_size.store(0, std::memory_order_relaxed);
         g_last_cb1 = {};
         g_last_cb2 = {};
         g_cb1_needs_barrier = false;
@@ -957,25 +1033,72 @@ bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, cons
     {
         if (!g_tracking_cb.load(std::memory_order_relaxed))
             return false;
-        bool any_cb = false;
+
+        const uint64_t s1 = g_cb1_expected_size.load(std::memory_order_relaxed);
+        const uint64_t s2 = g_cb2_expected_size.load(std::memory_order_relaxed);
+        struct QueuedCbUpdate
+        {
+            uint64_t heap;
+            uint32_t slot;
+            CbBinding cb;
+        };
+        thread_local std::vector<QueuedCbUpdate> tl_updates;
+        tl_updates.clear();
+
         for (uint32_t i = 0; i < count; ++i)
         {
-            if (is_cb_descriptor(updates[i].type))
+            const auto &u = updates[i];
+            if (!is_cb_descriptor(u.type) || u.count == 0)
+                continue;
+            const auto *br = static_cast<const reshade::api::buffer_range *>(u.descriptors);
+            bool any_match = false;
+            for (uint32_t k = 0; k < u.count; ++k)
             {
-                any_cb = true;
-                break;
+                if (br[k].buffer.handle != 0 && matches_target_cb_size(br[k].size, s1, s2))
+                {
+                    any_match = true;
+                    break;
+                }
+            }
+            if (!any_match)
+                continue;
+
+            reshade::api::descriptor_heap heap = {0};
+            uint32_t base_off = 0;
+            dev->get_descriptor_heap_offset(u.table, u.binding, u.array_offset, &heap, &base_off);
+            if (heap.handle == 0)
+                continue;
+
+            for (uint32_t k = 0; k < u.count; ++k)
+            {
+                if (br[k].buffer.handle != 0 && matches_target_cb_size(br[k].size, s1, s2))
+                    tl_updates.push_back({ heap.handle, base_off + k, { br[k].buffer.handle, br[k].offset, br[k].size } });
             }
         }
-        if (!any_cb)
+
+        if (tl_updates.empty())
             return false;
+
+        const std::lock_guard lock(g_cb_mutex);
+        uint64_t last_h = 0;
+        CbHeapTable *last_tbl = nullptr;
+        for (const auto &q : tl_updates)
+        {
+            if (q.heap != last_h)
+            {
+                register_cb_heap_locked(q.heap);
+                last_h = q.heap;
+                last_tbl = &g_cb_heap_slots[q.heap];
+            }
+            last_tbl->set(q.slot, q.cb);
+        }
+        return false;
     }
 
     for (uint32_t i = 0; i < count; ++i)
     {
         const auto &u = updates[i];
         const bool is_cb = is_cb_descriptor(u.type);
-        if (captured && !is_cb)
-            continue;
 
         reshade::api::descriptor_heap heap = {0};
         uint32_t base_off = 0;
@@ -993,7 +1116,7 @@ bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, cons
                     tbl.set(base_off + k, { br[k].buffer.handle, br[k].offset, br[k].size });
             }
         }
-        else if (!captured)
+        else
         {
             const std::lock_guard lock(g_gpu_mutex);
             if (g_view_to_res.empty())
@@ -1013,8 +1136,140 @@ bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, cons
 bool on_copy_descriptor_tables(reshade::api::device *dev, uint32_t count, const reshade::api::descriptor_table_copy *copies)
 {
     const bool captured = g_capture_done.load(std::memory_order_relaxed);
-    if (captured && (!g_tracking_cb.load(std::memory_order_relaxed) || g_cb_heap_count.load(std::memory_order_relaxed) == 0))
+    if (captured)
+    {
+        if (!g_tracking_cb.load(std::memory_order_relaxed) || g_cb_heap_count.load(std::memory_order_relaxed) == 0)
+            return false;
+
+        struct CopyCand
+        {
+            uint32_t ci;
+            uint64_t src_h;
+            uint32_t src_off;
+            uint64_t dst_h;
+            uint32_t dst_off;
+        };
+        thread_local std::vector<CopyCand> tl_cands;
+        thread_local std::vector<CopyCand> tl_hits;
+        tl_cands.clear();
+
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const auto &c = copies[i];
+            if (c.count == 0)
+                continue;
+            reshade::api::descriptor_heap src_h = {0};
+            uint32_t src_off = 0;
+            dev->get_descriptor_heap_offset(c.source_table, c.source_binding, c.source_array_offset, &src_h, &src_off);
+            if (is_known_cb_heap(src_h.handle))
+                tl_cands.push_back({ i, src_h.handle, src_off, 0, 0 });
+        }
+        if (tl_cands.empty())
+            return false;
+
+        tl_hits.clear();
+        {
+            const std::lock_guard lock(g_cb_mutex);
+            for (const auto &cand : tl_cands)
+            {
+                const auto sit = g_cb_heap_slots.find(cand.src_h);
+                if (sit != g_cb_heap_slots.end() && sit->second.has_any_in_range(cand.src_off, copies[cand.ci].count))
+                    tl_hits.push_back(cand);
+            }
+        }
+        if (tl_hits.empty())
+            return false;
+
+        for (auto &h : tl_hits)
+        {
+            const auto &c = copies[h.ci];
+            reshade::api::descriptor_heap dst_h = {0};
+            uint32_t dst_off = 0;
+            dev->get_descriptor_heap_offset(c.dest_table, c.dest_binding, c.dest_array_offset, &dst_h, &dst_off);
+            h.dst_h = dst_h.handle;
+            h.dst_off = dst_off;
+        }
+
+        struct PendingCb
+        {
+            uint32_t dslot;
+            CbBinding b;
+        };
+        thread_local std::vector<PendingCb> tl_pending;
+
+        const std::lock_guard lock(g_cb_mutex);
+        for (const auto &h : tl_hits)
+        {
+            const uint32_t n = copies[h.ci].count;
+            if (h.dst_h == 0 || (h.src_h == h.dst_h && h.src_off == h.dst_off))
+                continue;
+            const auto sit = g_cb_heap_slots.find(h.src_h);
+            if (sit == g_cb_heap_slots.end())
+                continue;
+            const CbHeapTable &src_tbl = sit->second;
+
+            auto copy_cb_slots = [&](auto &&emit) {
+                const uint32_t start = h.src_off;
+                const uint32_t end = h.src_off + n;
+                uint32_t pos = start;
+                while (pos < end)
+                {
+                    const uint32_t pi = pos >> 10;
+                    if (pi >= src_tbl.pages.size())
+                        break;
+                    const CbHeapPage *pg = src_tbl.pages[pi].get();
+                    const uint32_t page_end = std::min(end, (pi + 1u) << 10);
+                    if (!pg)
+                    {
+                        pos = page_end;
+                        continue;
+                    }
+                    const uint32_t w = (pos & 1023u) >> 6;
+                    const uint32_t bit_lo = pos & 63u;
+                    const uint32_t word_end = std::min(page_end, (pos & ~63u) + 64u);
+                    const uint32_t nbits = word_end - pos;
+                    const uint64_t mask = (nbits >= 64u) ? (~0ULL << bit_lo) : (((1ULL << nbits) - 1ULL) << bit_lo);
+                    uint64_t active = pg->present[w] & mask;
+                    while (active != 0)
+                    {
+                        const uint32_t b = static_cast<uint32_t>(std::countr_zero(active));
+                        const uint32_t si = (w << 6) + b;
+                        const uint32_t rel = ((pi << 10) + si) - start;
+                        emit(h.dst_off + rel, pg->slots[si]);
+                        active &= (active - 1ULL);
+                    }
+                    pos = word_end;
+                }
+            };
+
+            bool copied_cb = false;
+            if (h.src_h != h.dst_h)
+            {
+                CbHeapTable *dst_tbl = nullptr;
+                copy_cb_slots([&](uint32_t dslot, const CbBinding &b) {
+                    if (!dst_tbl)
+                        dst_tbl = &g_cb_heap_slots[h.dst_h];
+                    dst_tbl->set(dslot, b);
+                    copied_cb = true;
+                });
+            }
+            else
+            {
+                tl_pending.clear();
+                copy_cb_slots([&](uint32_t dslot, const CbBinding &b) { tl_pending.push_back({ dslot, b }); });
+                if (!tl_pending.empty())
+                {
+                    CbHeapTable &self_tbl = g_cb_heap_slots[h.dst_h];
+                    for (const auto &p : tl_pending)
+                        self_tbl.set(p.dslot, p.b);
+                    copied_cb = true;
+                }
+            }
+            if (copied_cb)
+                register_cb_heap_locked(h.dst_h);
+        }
         return false;
+    }
 
     for (uint32_t i = 0; i < count; ++i)
     {
@@ -1024,13 +1279,9 @@ bool on_copy_descriptor_tables(reshade::api::device *dev, uint32_t count, const 
         reshade::api::descriptor_heap src_h = {0}, dst_h = {0};
         uint32_t src_off = 0, dst_off = 0;
         dev->get_descriptor_heap_offset(c.source_table, c.source_binding, c.source_array_offset, &src_h, &src_off);
-
-        const bool src_is_cb = is_known_cb_heap(src_h.handle);
-        if (captured && !src_is_cb)
-            continue;
-
         dev->get_descriptor_heap_offset(c.dest_table, c.dest_binding, c.dest_array_offset, &dst_h, &dst_off);
-        if (src_is_cb && !(src_h.handle == dst_h.handle && src_off == dst_off))
+
+        if (is_known_cb_heap(src_h.handle) && !(src_h.handle == dst_h.handle && src_off == dst_off))
         {
             const std::lock_guard lock(g_cb_mutex);
             const auto sit = g_cb_heap_slots.find(src_h.handle);
@@ -1039,71 +1290,21 @@ bool on_copy_descriptor_tables(reshade::api::device *dev, uint32_t count, const 
                 const CbHeapTable &src_tbl = sit->second;
                 CbHeapTable *dst_tbl = nullptr;
                 bool copied_cb = false;
-
-                auto copy_cb_slots = [&](auto &&emit) {
-                    const uint32_t start = src_off;
-                    const uint32_t end = src_off + c.count;
-                    uint32_t pos = start;
-                    while (pos < end)
-                    {
-                        const uint32_t pi = pos >> 10;
-                        if (pi >= src_tbl.pages.size())
-                            break;
-                        const CbHeapPage *pg = src_tbl.pages[pi].get();
-                        const uint32_t page_end = std::min(end, (pi + 1u) << 10);
-                        if (!pg)
-                        {
-                            pos = page_end;
-                            continue;
-                        }
-                        const uint32_t w = (pos & 1023u) >> 6;
-                        const uint32_t bit_lo = pos & 63u;
-                        const uint32_t word_end = std::min(page_end, (pos & ~63u) + 64u);
-                        const uint32_t nbits = word_end - pos;
-                        const uint64_t mask = (nbits >= 64u) ? (~0ULL << bit_lo) : (((1ULL << nbits) - 1ULL) << bit_lo);
-                        uint64_t active = pg->present[w] & mask;
-                        while (active != 0)
-                        {
-                            const uint32_t b = static_cast<uint32_t>(std::countr_zero(active));
-                            const uint32_t si = (w << 6) + b;
-                            const uint32_t rel = ((pi << 10) + si) - start;
-                            emit(dst_off + rel, pg->slots[si]);
-                            copied_cb = true;
-                            active &= (active - 1ULL);
-                        }
-                        pos = word_end;
-                    }
-                };
-
-                if (src_h.handle != dst_h.handle)
+                for (uint32_t k = 0; k < c.count; ++k)
                 {
-                    copy_cb_slots([&](uint32_t dslot, const CbBinding &b) {
+                    CbBinding b{};
+                    if (src_tbl.get(src_off + k, b))
+                    {
                         if (!dst_tbl)
                             dst_tbl = &g_cb_heap_slots[dst_h.handle];
-                        dst_tbl->set(dslot, b);
-                    });
-                }
-                else
-                {
-                    struct PendingCb
-                    {
-                        uint32_t dslot;
-                        CbBinding b;
-                    };
-                    std::vector<PendingCb> tmp;
-                    copy_cb_slots([&](uint32_t dslot, const CbBinding &b) { tmp.push_back({ dslot, b }); });
-                    if (!tmp.empty())
-                    {
-                        CbHeapTable &self_tbl = g_cb_heap_slots[dst_h.handle];
-                        for (const auto &p : tmp)
-                            self_tbl.set(p.dslot, p.b);
+                        dst_tbl->set(dst_off + k, b);
+                        copied_cb = true;
                     }
                 }
                 if (copied_cb)
                     register_cb_heap_locked(dst_h.handle);
             }
         }
-        if (!captured)
         {
             const std::lock_guard lock(g_gpu_mutex);
             const auto sit = g_heap_slots.find(src_h.handle);
@@ -1194,22 +1395,6 @@ void on_bind_descriptor_tables(reshade::api::command_list *cmd, reshade::api::sh
     }
 }
 
-void on_push_descriptors(reshade::api::command_list *cmd, reshade::api::shader_stage stages,
-                         reshade::api::pipeline_layout layout, uint32_t param,
-                         const reshade::api::descriptor_table_update &u)
-{
-    if (g_capture_done.load(std::memory_order_relaxed) || !g_session_active.load(std::memory_order_relaxed) ||
-        (stages & reshade::api::shader_stage::compute) != reshade::api::shader_stage::compute)
-        return;
-    CmdState &cs = tl_cmd_states[cmd->get_native()];
-    cs.compute_layout = layout;
-    auto &vec = cs.pushed[param];
-    if (vec.size() < u.binding + u.count)
-        vec.resize(u.binding + u.count);
-    for (uint32_t k = 0; k < u.count; ++k)
-        write_descriptor_entry(u.type, u.descriptors, k, vec[u.binding + k]);
-}
-
 inline float hash2d_01(int64_t ix, int64_t iy)
 {
     uint32_t h = static_cast<uint32_t>(ix) * 374761393u + static_cast<uint32_t>(iy) * 668265263u;
@@ -1248,40 +1433,76 @@ inline float c_to_sky_fraction(float c)
     return std::min(1.0f, 0.75f + 0.25f * ((c - 0.58f) / 0.42f));
 }
 
-// Sample our N x N x 32 float weather grid at (lat_deg, lon_deg) and synthesize world-locked mesoscale
-// cloud cluster structure so MSFS renders coherent decks, bands, and gaps rather than uniform popcorn.
-void sample_grid(const uint8_t *table, double lat_deg, double lon_deg, float scatter, float cell_blend, float grid_smooth,
-                 float cloud_structure, float vert_bleed, float *out_31_c, float &out_rain_mmh)
+struct SampleGridCtx
 {
-    uint32_t hdr[4];
-    float p0[4], p1[4];
-    std::memcpy(hdr, table + 0, 16);
-    std::memcpy(p0, table + 16, 16);
-    std::memcpy(p1, table + 32, 16);
-    const int gn = static_cast<int>(hdr[1]);
-    if (hdr[0] != cswx::kGridMagic || gn < 2 || gn > cswx::kMaxGridN)
-    {
-        std::memset(out_31_c, 0, 31 * sizeof(float));
-        out_rain_mmh = 0.0f;
-        return;
-    }
-    const float clon = p0[0], clat = p0[1], half_g = p0[2], inv_step = p0[3], n_lon = p1[2];
-    const float wgx0 = static_cast<float>(lon_deg) * inv_step;
-    const float wgy = static_cast<float>(lat_deg) * inv_step;
-    float dx = wgx0 - clon;
-    if (dx > 0.5f * n_lon)
-        dx -= n_lon;
-    if (dx < -0.5f * n_lon)
-        dx += n_lon;
-    const float dy = wgy - clat;
-    const float gx0 = half_g + dx;
-    const float gy0 = half_g + dy;
-    const float wgx = clon + dx;
+    int gn = 0;
+    float clon = 0.0f;
+    float clat = 0.0f;
+    float half_g = 0.0f;
+    float inv_step = 0.0f;
+    float n_lon = 0.0f;
+    const float *cells = nullptr;
+    float eff_blend = 0.0f;
+    float wm = 0.0f;
+    float st = 0.0f;
+    float vb_amt = 0.0f;
+    float w1 = 0.0f, w2 = 0.0f, w3 = 0.0f;
+    float w_inv_sum = 1.0f;
+    float meso_inv_scale = 1.0f;
 
-    const float eff_blend = cell_blend * (1.0f - grid_smooth);
-    const float wm = eff_blend * 0.32f;
-    const float gxw = gx0 + wm * std::sin(wgy * 2.7f + wgx);
-    const float gyw = gy0 + wm * std::cos(wgx * 2.9f + wgy);
+    bool init(const uint8_t *table, const cswx::WeatherSettings &s)
+    {
+        uint32_t hdr[4];
+        float p0[4], p1[4];
+        std::memcpy(hdr, table + 0, 16);
+        std::memcpy(p0, table + 16, 16);
+        std::memcpy(p1, table + 32, 16);
+        gn = static_cast<int>(hdr[1]);
+        if (hdr[0] != cswx::kGridMagic || gn < 2 || gn > cswx::kMaxGridN)
+            return false;
+        clon = p0[0];
+        clat = p0[1];
+        half_g = p0[2];
+        inv_step = p0[3];
+        n_lon = p1[2];
+        cells = reinterpret_cast<const float *>(table + 64);
+
+        eff_blend = s.cell_blend * (1.0f - s.grid_smooth);
+        wm = eff_blend * 0.32f;
+        st = std::clamp(s.cloud_structure, 0.0f, 1.0f);
+        vb_amt = std::clamp(s.vert_bleed, 0.0f, 1.0f);
+        const float sc = std::clamp(s.scatter, 0.0f, 1.0f);
+        w1 = 0.65f * (1.0f - sc) + 0.15f * sc;
+        w2 = 0.25f * (1.0f - sc) + 0.35f * sc;
+        w3 = 0.10f * (1.0f - sc) + 0.50f * sc;
+        const float w_sum = w1 + w2 + w3;
+        w_inv_sum = 1.0f / w_sum;
+        const float w_std = std::sqrt(w1 * w1 + w2 * w2 + w3 * w3) * w_inv_sum;
+        meso_inv_scale = 1.0f / (0.68f * w_std);
+        return true;
+    }
+};
+
+// Sample pre-parsed N x N x 32 float weather grid at (lat_deg, lon_deg) and synthesize world-locked mesoscale
+// cloud cluster structure so MSFS renders coherent decks, bands, and gaps rather than uniform popcorn.
+inline void sample_grid_fast(const SampleGridCtx &ctx, double lat_deg, double lon_deg, double cos_lat_col,
+                             float *out_31_c, float &out_rain_mmh)
+{
+    const int gn = ctx.gn;
+    const float wgx0 = static_cast<float>(lon_deg) * ctx.inv_step;
+    const float wgy = static_cast<float>(lat_deg) * ctx.inv_step;
+    float dx = wgx0 - ctx.clon;
+    if (dx > 0.5f * ctx.n_lon)
+        dx -= ctx.n_lon;
+    if (dx < -0.5f * ctx.n_lon)
+        dx += ctx.n_lon;
+    const float dy = wgy - ctx.clat;
+    const float gx0 = ctx.half_g + dx;
+    const float gy0 = ctx.half_g + dy;
+    const float wgx = ctx.clon + dx;
+
+    const float gxw = (ctx.wm > 0.0f) ? (gx0 + ctx.wm * std::sin(wgy * 2.7f + wgx)) : gx0;
+    const float gyw = (ctx.wm > 0.0f) ? (gy0 + ctx.wm * std::cos(wgx * 2.9f + wgy)) : gy0;
     const float gx = std::clamp(gxw, 0.0f, static_cast<float>(gn - 1));
     const float gy = std::clamp(gyw, 0.0f, static_cast<float>(gn - 1));
 
@@ -1291,53 +1512,46 @@ void sample_grid(const uint8_t *table, double lat_deg, double lon_deg, float sca
     const int iy1 = std::min(iy0 + 1, gn - 1);
     const float fxl = gx - static_cast<float>(ix0);
     const float fyl = gy - static_cast<float>(iy0);
-    const float fx = fxl + eff_blend * (fxl * fxl * (3.0f - 2.0f * fxl) - fxl);
-    const float fy = fyl + eff_blend * (fyl * fyl * (3.0f - 2.0f * fyl) - fyl);
+    const float fx = fxl + ctx.eff_blend * (fxl * fxl * (3.0f - 2.0f * fxl) - fxl);
+    const float fy = fyl + ctx.eff_blend * (fyl * fyl * (3.0f - 2.0f * fyl) - fyl);
+    const float fx1 = 1.0f - fx;
+    const float fy1 = 1.0f - fy;
+    const float w00 = fx1 * fy1;
+    const float w10 = fx * fy1;
+    const float w01 = fx1 * fy;
+    const float w11 = fx * fy;
 
-    const float *cells = reinterpret_cast<const float *>(table + 64);
-    const float *c00 = cells + (iy0 * gn + ix0) * cswx::kGridCellFloats;
-    const float *c10 = cells + (iy0 * gn + ix1) * cswx::kGridCellFloats;
-    const float *c01 = cells + (iy1 * gn + ix0) * cswx::kGridCellFloats;
-    const float *c11 = cells + (iy1 * gn + ix1) * cswx::kGridCellFloats;
+    const float *c00 = ctx.cells + (iy0 * gn + ix0) * cswx::kGridCellFloats;
+    const float *c10 = ctx.cells + (iy0 * gn + ix1) * cswx::kGridCellFloats;
+    const float *c01 = ctx.cells + (iy1 * gn + ix0) * cswx::kGridCellFloats;
+    const float *c11 = ctx.cells + (iy1 * gn + ix1) * cswx::kGridCellFloats;
 
-    const float st = std::clamp(cloud_structure, 0.0f, 1.0f);
+    const float st = ctx.st;
     float meso = 0.5f;
     if (st > 0.0f)
     {
-        // World-locked 3-octave mesoscale structure in km (~48 km frontal bands, ~20 km decks, ~9 km convective cells).
-        // Uses cos(lat) at local column latitude and wrapped lon so patterns never crawl as the camera moves.
-        const double cos_l = std::max(0.2, std::cos(lat_deg / kRadToDeg));
         const double km_n = lat_deg * 111.12;
-        const double km_e = lon_deg * 111.12 * cos_l;
+        const double km_e = lon_deg * 111.12 * cos_lat_col;
         const float n1 = value_noise_2d(km_e * (1.0 / 48.0), km_n * (1.0 / 48.0));
         const float n2 = value_noise_2d((0.8 * km_e - 0.6 * km_n) * (1.0 / 20.0) + 17.3,
                                         (0.6 * km_e + 0.8 * km_n) * (1.0 / 20.0) + 31.7);
         const float n3 = value_noise_2d((0.6 * km_e + 0.8 * km_n) * (1.0 / 9.0) + 53.1,
                                         (-0.8 * km_e + 0.6 * km_n) * (1.0 / 9.0) + 11.9);
 
-        const float sc = std::clamp(scatter, 0.0f, 1.0f);
-        const float w1 = 0.65f * (1.0f - sc) + 0.15f * sc;
-        const float w2 = 0.25f * (1.0f - sc) + 0.35f * sc;
-        const float w3 = 0.10f * (1.0f - sc) + 0.50f * sc;
-        const float w_sum = w1 + w2 + w3;
-        const float raw = (w1 * n1 + w2 * n2 + w3 * n3) / w_sum;
-        const float w_std = std::sqrt(w1 * w1 + w2 * w2 + w3 * w3) / w_sum;
-        meso = std::clamp((raw - 0.5f) / (0.68f * w_std) + 0.5f, 0.0f, 1.0f);
+        const float raw = (ctx.w1 * n1 + ctx.w2 * n2 + ctx.w3 * n3) * ctx.w_inv_sum;
+        meso = std::clamp((raw - 0.5f) * ctx.meso_inv_scale + 0.5f, 0.0f, 1.0f);
     }
 
-    const float r0 = c00[31] + fx * (c10[31] - c00[31]);
-    const float r1 = c01[31] + fx * (c11[31] - c01[31]);
-    const float rb0 = r0 + fy * (r1 - r0);
+    const float rb0 = w00 * c00[31] + w10 * c10[31] + w01 * c01[31] + w11 * c11[31];
     const float rb = std::min(rb0 + 0.025f * rb0 * rb0, 150.0f);
     const float rain_struct = rb * (0.65f + 0.85f * meso);
     out_rain_mmh = rb + st * (rain_struct - rb);
     const float rain_boost = std::min(out_rain_mmh * 0.008f, 0.06f);
+    const float struct_hi = 0.04f * (meso - 0.35f) + rain_boost;
 
     for (int k = 0; k < 31; ++k)
     {
-        const float v0 = c00[k] + fx * (c10[k] - c00[k]);
-        const float v1 = c01[k] + fx * (c11[k] - c01[k]);
-        const float vb = v0 + fy * (v1 - v0);
+        const float vb = w00 * c00[k] + w10 * c10[k] + w01 * c01[k] + w11 * c11[k];
         if (vb <= 0.015f)
         {
             out_31_c[k] = 0.0f;
@@ -1354,13 +1568,12 @@ void sample_grid(const uint8_t *table, double lat_deg, double lon_deg, float sca
         float struct_c = 0.0f;
         if (f_sky >= 0.92f)
         {
-            struct_c = std::clamp(vb + 0.04f * (meso - 0.35f) + rain_boost, 0.90f, 1.0f);
+            struct_c = std::clamp(vb + struct_hi, 0.90f, 1.0f);
         }
         else
         {
-            // Threshold by sky cover fraction so broken/scattered clouds form coherent decks & bands with clean gaps
             const float thresh = 1.0f - f_sky;
-            const float t = std::clamp((meso - thresh + 0.06f) / 0.22f, 0.0f, 1.0f);
+            const float t = std::clamp((meso - thresh + 0.06f) * (1.0f / 0.22f), 0.0f, 1.0f);
             if (t > 0.0f)
             {
                 const float ts = t * t * (3.0f - 2.0f * t);
@@ -1371,9 +1584,9 @@ void sample_grid(const uint8_t *table, double lat_deg, double lon_deg, float sca
         }
         out_31_c[k] = raw_c + st * (struct_c - raw_c);
     }
-    const float vb_amt = std::clamp(vert_bleed, 0.0f, 1.0f);
-    if (vb_amt > 0.0f)
+    if (ctx.vb_amt > 0.0f)
     {
+        const float vb_amt = ctx.vb_amt;
         float orig[31];
         std::memcpy(orig, out_31_c, sizeof(orig));
         for (int k = 0; k < 31; ++k)
@@ -1530,9 +1743,15 @@ bool generate_weather_staging(const cswx::WeatherSettings &s, const CbTransform 
     std::memcpy(gn_hdr, grid_table.data(), 16);
     g_active_grid_n.store(gn_hdr[1], std::memory_order_relaxed);
 
-    clouds_out.assign(static_cast<size_t>(256u) * 256u * 32u * c_bpp, 0);
+    SampleGridCtx ctx;
+    if (!ctx.init(grid_table.data(), s))
+        return false;
+
+    const size_t plane_bytes = static_cast<size_t>(256u) * 256u * c_bpp;
+    clouds_out.resize(plane_bytes * 32u);
+    std::memset(clouds_out.data() + plane_bytes * 31u, 0, plane_bytes);
     if (r_bpp > 0)
-        rain_out.assign(static_cast<size_t>(256u) * 256u * r_bpp, 0);
+        rain_out.resize(static_cast<size_t>(256u) * 256u * r_bpp);
     else
         rain_out.clear();
 
@@ -1544,7 +1763,7 @@ bool generate_weather_staging(const cswx::WeatherSettings &s, const CbTransform 
         std::hypot(static_cast<double>(cb.p0[0]), static_cast<double>(cb.p0[2])) *
         std::hypot(static_cast<double>(cb.p2[0]), static_cast<double>(cb.p2[2]));
     const bool have_2x2 = (norm_prod > 1e-20) && (std::abs(det) > 1e-4 * norm_prod);
-    const double cos_lat = std::max(0.1, std::cos(out_lat / kRadToDeg));
+    const double cos_lat = std::max(0.2, std::cos(out_lat / kRadToDeg));
 
     if (!g_logged_cb_transform)
     {
@@ -1554,6 +1773,10 @@ bool generate_weather_staging(const cswx::WeatherSettings &s, const CbTransform 
                 out_lat, out_lon, u_cam_frac, v_cam_frac, Y, det, have_2x2 ? 1 : 0, cb.p0[0], cb.p0[1], cb.p0[2],
                 cb.p0[3], cb.p2[0], cb.p2[1], cb.p2[2], cb.p2[3]);
     }
+
+    const size_t row_bytes = 256u * c_bpp;
+    thread_local std::vector<uint8_t> tl_row_buf;
+    tl_row_buf.resize(31u * row_bytes);
 
     float slice_c[31];
     for (int y = 0; y < 256; ++y)
@@ -1576,6 +1799,7 @@ bool generate_weather_staging(const cswx::WeatherSettings &s, const CbTransform 
 
             double pt_lat = out_lat;
             double pt_lon = out_lon;
+            double cos_col = cos_lat;
             if (have_2x2)
             {
                 const double wx = (du * cb.p2[2] - dv * cb.p0[2]) / det;
@@ -1586,11 +1810,13 @@ bool generate_weather_staging(const cswx::WeatherSettings &s, const CbTransform 
                                   static_cast<double>(cb.g111[2]) * wz + cb.g111[3];
                 const double pz = static_cast<double>(cb.g112[0]) * wx + static_cast<double>(cb.g112[1]) * Y +
                                   static_cast<double>(cb.g112[2]) * wz + cb.g112[3];
-                const double n = std::sqrt(px * px + py * py + pz * pz);
+                const double xy2 = px * px + py * py;
+                const double n = std::sqrt(xy2 + pz * pz);
                 if (n > 0.1)
                 {
                     pt_lat = std::asin(std::clamp(pz / n, -1.0, 1.0)) * kRadToDeg;
                     pt_lon = std::atan2(py, px) * kRadToDeg;
+                    cos_col = std::max(0.2, std::sqrt(xy2) / n);
                 }
             }
             else
@@ -1601,19 +1827,21 @@ bool generate_weather_staging(const cswx::WeatherSettings &s, const CbTransform 
             }
 
             float rain_mmh = 0.0f;
-            sample_grid(grid_table.data(), pt_lat, pt_lon, s.scatter, s.cell_blend, s.grid_smooth, s.cloud_structure,
-                        s.vert_bleed, slice_c, rain_mmh);
+            sample_grid_fast(ctx, pt_lat, pt_lon, cos_col, slice_c, rain_mmh);
 
             for (int z = 0; z < 31; ++z)
-            {
-                const size_t off = (static_cast<size_t>(z) * 256u * 256u + static_cast<size_t>(y) * 256u + x) * c_bpp;
-                pack_texel(cloud_fmt, slice_c[z], clouds_out.data() + off);
-            }
+                pack_texel(cloud_fmt, slice_c[z], tl_row_buf.data() + static_cast<size_t>(z) * row_bytes + x * c_bpp);
             if (r_bpp > 0)
             {
                 const size_t roff = (static_cast<size_t>(y) * 256u + x) * r_bpp;
                 pack_texel(rain_fmt, rain_mmh, rain_out.data() + roff);
             }
+        }
+        const size_t y_off = static_cast<size_t>(y) * row_bytes;
+        for (int z = 0; z < 31; ++z)
+        {
+            std::memcpy(clouds_out.data() + static_cast<size_t>(z) * plane_bytes + y_off,
+                        tl_row_buf.data() + static_cast<size_t>(z) * row_bytes, row_bytes);
         }
     }
     return true;
@@ -1865,10 +2093,14 @@ bool read_cb_transform_direct(reshade::api::device *dev, const CbBinding &cb1, c
     return true;
 }
 
-CbBinding resolve_live_cb(uint64_t cmd_native, uint32_t slot_idx, const CbBinding &fallback)
+void resolve_live_cbs(uint64_t cmd_native, uint32_t slot1, const CbBinding &fb1, CbBinding &out1,
+                      uint32_t slot2, const CbBinding &fb2, CbBinding &out2)
 {
-    if (slot_idx == UINT32_MAX)
-        return fallback;
+    out1 = fb1;
+    out2 = fb2;
+    if (slot1 == UINT32_MAX && slot2 == UINT32_MAX)
+        return;
+
     BoundSlot slot{};
     for (const auto &e : tl_cmd_cb)
     {
@@ -1878,6 +2110,7 @@ CbBinding resolve_live_cb(uint64_t cmd_native, uint32_t slot_idx, const CbBindin
             break;
         }
     }
+
     const std::lock_guard lock(g_cb_mutex);
     if (slot.heap == 0)
     {
@@ -1890,12 +2123,13 @@ CbBinding resolve_live_cb(uint64_t cmd_native, uint32_t slot_idx, const CbBindin
         const auto hit = g_cb_heap_slots.find(slot.heap);
         if (hit != g_cb_heap_slots.end())
         {
-            CbBinding out{};
-            if (hit->second.get(slot.offset + slot_idx, out))
-                return out;
+            CbBinding tmp{};
+            if (slot1 != UINT32_MAX && hit->second.get(slot.offset + slot1, tmp))
+                out1 = tmp;
+            if (slot2 != UINT32_MAX && hit->second.get(slot.offset + slot2, tmp))
+                out2 = tmp;
         }
     }
-    return fallback;
 }
 
 bool on_dispatch(reshade::api::command_list *cmd, uint32_t gx, uint32_t gy, uint32_t gz)
@@ -2038,6 +2272,10 @@ bool on_dispatch(reshade::api::command_list *cmd, uint32_t gx, uint32_t gy, uint
             g_cb_table_param = cb_param;
             g_cb1_slot = cb1_slot;
             g_cb2_slot = cb2_slot;
+            g_cb1_expected_size.store((cb1_found.size != 0 && cb1_found.size != UINT64_MAX) ? cb1_found.size : 0,
+                                      std::memory_order_relaxed);
+            g_cb2_expected_size.store((cb2_found.size != 0 && cb2_found.size != UINT64_MAX) ? cb2_found.size : 0,
+                                      std::memory_order_relaxed);
             g_last_cb1 = cb1_found;
             g_last_cb2 = cb2_found;
             if (cb_param != UINT32_MAX)
@@ -2080,11 +2318,16 @@ bool on_dispatch(reshade::api::command_list *cmd, uint32_t gx, uint32_t gy, uint
         g_logged_wait_provider = false;
     }
 
-    cswx::WeatherSettings s;
+    thread_local uint64_t tl_cached_settings_ver = 0;
+    thread_local cswx::WeatherSettings tl_cached_settings{};
+    const uint64_t cur_settings_ver = g_settings_ver.load(std::memory_order_acquire);
+    if (cur_settings_ver != tl_cached_settings_ver)
     {
         const std::lock_guard lock(g_state_mutex);
-        s = g_settings;
+        tl_cached_settings = g_settings;
+        tl_cached_settings_ver = cur_settings_ver;
     }
+    const cswx::WeatherSettings &s = tl_cached_settings;
     g_hook_active.store(session_on, std::memory_order_relaxed);
 
     if (!session_on || !s.dynamic_clouds)
@@ -2108,8 +2351,8 @@ bool on_dispatch(reshade::api::command_list *cmd, uint32_t gx, uint32_t gy, uint
     }
 
     const ULONGLONG now_ms = GetTickCount64();
-    const CbBinding cb1 = resolve_live_cb(cmd_native, g_cb1_slot, g_last_cb1);
-    const CbBinding cb2 = resolve_live_cb(cmd_native, g_cb2_slot, g_last_cb2);
+    CbBinding cb1{}, cb2{};
+    resolve_live_cbs(cmd_native, g_cb1_slot, g_last_cb1, cb1, g_cb2_slot, g_last_cb2, cb2);
 
     // 1. Read live CB transform directly on CPU (0ms lag); cache identical same-frame dispatches (< 8 ms).
     CbTransform live_cb{};
@@ -2118,7 +2361,7 @@ bool on_dispatch(reshade::api::command_list *cmd, uint32_t gx, uint32_t gy, uint
     const bool same_cb_bindings =
         (cb1.buf != 0 && cb2.buf != 0 && cb1.buf == g_last_read_cb1.buf && cb1.offset == g_last_read_cb1.offset &&
          cb2.buf == g_last_read_cb2.buf && cb2.offset == g_last_read_cb2.offset && g_last_read_cb.valid &&
-         (now_ms - g_last_cb_read_ms) < 2ULL);
+         (now_ms - g_last_cb_read_ms) < 8ULL);
     if (same_cb_bindings)
     {
         live_cb = g_last_read_cb;
@@ -2446,7 +2689,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         reshade::register_event<reshade::addon_event::copy_descriptor_tables>(on_copy_descriptor_tables);
         reshade::register_event<reshade::addon_event::bind_pipeline>(on_bind_pipeline);
         reshade::register_event<reshade::addon_event::bind_descriptor_tables>(on_bind_descriptor_tables);
-        reshade::register_event<reshade::addon_event::push_descriptors>(on_push_descriptors);
         reshade::register_event<reshade::addon_event::copy_buffer_to_texture>(on_copy_buffer_to_texture);
         reshade::register_event<reshade::addon_event::copy_texture_region>(on_copy_texture_region);
         reshade::register_event<reshade::addon_event::copy_resource>(on_copy_resource);

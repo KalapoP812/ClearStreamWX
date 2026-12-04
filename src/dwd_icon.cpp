@@ -34,16 +34,16 @@ namespace
 {
 constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
 
-// ICON-EU regular lat-lon domain: 1377 x 657 at 0.0625 deg
-constexpr int kEuLonN = 1377;
-constexpr int kEuLatN = 657;
+// ICON-EU icosahedral domain (~6.5 km): 768,608 cells (Europe bounding box)
+constexpr size_t kEuPts = 768608;
 constexpr double kEuLonMin = -23.5;
 constexpr double kEuLonMax = 62.5;
 constexpr double kEuLatMin = 29.5;
 constexpr double kEuLatMax = 70.5;
 constexpr double kEuStepDeg = 0.0625;
 constexpr int kEuOutGridN = 65;
-constexpr int kEuMaxLevel = 74;  // 1..74 model levels, 75 = surface HHL
+constexpr int kEuMinClcLevel = 1;  // published CLC levels are 1..74
+constexpr int kEuMaxLevel = 74;    // 75 = surface HHL
 
 // ICON Global R3B07 icosahedral domain: 2,949,120 cells (~13 km)
 constexpr size_t kGlPts = 2949120;
@@ -486,15 +486,16 @@ bool decode_grib2_ccsds_raw(const uint8_t *grib, size_t size, std::vector<float>
     return true;
 }
 
-bool decode_bz2_grib2(const uint8_t *bz2_bytes, size_t bz2_len, Domain dom, std::vector<float> &out)
+bool decode_grib2_packet(const uint8_t *bytes, size_t len, Domain dom, std::vector<float> &out)
 {
+    const size_t expected_npts = (dom == Domain::Eu) ? kEuPts : kGlPts;
+    if (len >= 4 && std::memcmp(bytes, "GRIB", 4) == 0)
+        return decode_grib2_ccsds_raw(bytes, len, out, expected_npts, false, 0, 0);
+
     std::vector<uint8_t> grib;
-    if (!decompress_bz2(bz2_bytes, bz2_len, grib))
+    if (!decompress_bz2(bytes, len, grib))
         return false;
-    if (dom == Domain::Eu)
-        return decode_grib2_ccsds_raw(grib.data(), grib.size(), out, static_cast<size_t>(kEuLonN) * kEuLatN, true,
-                                      kEuLonN, kEuLatN);
-    return decode_grib2_ccsds_raw(grib.data(), grib.size(), out, kGlPts, false, 0, 0);
+    return decode_grib2_ccsds_raw(grib.data(), grib.size(), out, expected_npts, false, 0, 0);
 }
 
 // ---- WinHTTP opendata.dwd.de helpers
@@ -560,33 +561,39 @@ std::string format_utc_tag(int64_t utc_s)
     const time_t t = static_cast<time_t>(utc_s);
     struct tm g = {};
     gmtime_s(&g, &t);
-    char buf[16];
-    snprintf(buf, sizeof(buf), "%04d%02d%02d%02d", g.tm_year + 1900, g.tm_mon + 1, g.tm_mday, g.tm_hour);
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d%%3A00", g.tm_year + 1900, g.tm_mon + 1, g.tm_mday, g.tm_hour);
     return std::string(buf);
 }
 
-std::string build_dwd_path(Domain dom, const std::string &run_tag, const std::string &var_dir,
-                           const std::string &kind_str, const std::string &suffix)
+std::string format_step_file(int fcst_hr)
 {
-    // run_tag = YYYYMMDDHH
-    const std::string cyc = run_tag.substr(8, 2);
-    if (dom == Domain::Eu)
-    {
-        return "/weather/nwp/icon-eu/grib/" + cyc + "/" + var_dir + "/icon-eu_europe_regular-lat-lon_" + kind_str +
-               "_" + run_tag + "_" + suffix + ".grib2.bz2";
-    }
-    return "/weather/nwp/icon/grib/" + cyc + "/" + var_dir + "/icon_global_icosahedral_" + kind_str + "_" + run_tag +
-           "_" + suffix + ".grib2.bz2";
+    char buf[32];
+    snprintf(buf, sizeof(buf), "PT%03dH00M.grib2", fcst_hr);
+    return std::string(buf);
 }
 
-bool download_and_decode(HINTERNET hConnect, Domain dom, const std::string &run_tag, const std::string &var_dir,
-                         const std::string &kind_str, const std::string &suffix, std::vector<float> &out)
+std::string build_dwd_path(Domain dom, const std::string &run_tag, const std::string &var_name, int level,
+                           const std::string &step_file)
 {
-    std::vector<uint8_t> bz2;
-    const std::wstring wp = widen(build_dwd_path(dom, run_tag, var_dir, kind_str, suffix));
-    if (!http_request_dwd(hConnect, L"GET", wp, &bz2))
+    // New DWD OpenData v1 layout (plain uncompressed .grib2)
+    const std::string model = (dom == Domain::Eu) ? "icon-eu" : "icon";
+    if (level > 0)
+    {
+        return "/weather/nwp/v1/m/" + model + "/p/" + var_name + "/lvt1/150/lv1/" + std::to_string(level) + "/r/" +
+               run_tag + "/s/" + step_file;
+    }
+    return "/weather/nwp/v1/m/" + model + "/p/" + var_name + "/r/" + run_tag + "/s/" + step_file;
+}
+
+bool download_and_decode(HINTERNET hConnect, Domain dom, const std::string &run_tag, const std::string &var_name,
+                         int level, const std::string &step_file, std::vector<float> &out)
+{
+    std::vector<uint8_t> raw;
+    const std::wstring wp = widen(build_dwd_path(dom, run_tag, var_name, level, step_file));
+    if (!http_request_dwd(hConnect, L"GET", wp, &raw))
         return false;
-    return decode_bz2_grib2(bz2.data(), bz2.size(), dom, out);
+    return decode_grib2_packet(raw.data(), raw.size(), dom, out);
 }
 
 uint8_t pack_slice_span(double base_m, double top_m)
@@ -619,9 +626,9 @@ bool ensure_static_grid(Domain dom, const std::string &run_tag, HINTERNET hSessi
     if (sg.ready)
         return true;
 
-    const size_t npts = (dom == Domain::Eu) ? (static_cast<size_t>(kEuLonN) * kEuLatN) : kGlPts;
+    const size_t npts = (dom == Domain::Eu) ? kEuPts : kGlPts;
     const int max_lvl = (dom == Domain::Eu) ? kEuMaxLevel : kGlMaxLevel;
-    const int min_clc_lvl = (dom == Domain::Eu) ? 1 : kGlMinClcLevel;
+    const int min_clc_lvl = (dom == Domain::Eu) ? kEuMinClcLevel : kGlMinClcLevel;
 
     HINTERNET hConnect = WinHttpConnect(hSession, L"opendata.dwd.de", INTERNET_DEFAULT_HTTPS_PORT, 0);
     if (!hConnect)
@@ -631,14 +638,16 @@ bool ensure_static_grid(Domain dom, const std::string &run_tag, HINTERNET hSessi
     next.npts = npts;
     next.run_tag = run_tag;
 
-    if (dom == Domain::Global)
     {
-        emit_log("dwd-icon: downloading global icosahedral coordinates (CLAT/CLON)...");
+        emit_log(std::string("dwd-icon: downloading icosahedral coordinates (") +
+                 (dom == Domain::Eu ? "ICON-EU" : "ICON-Global") + " CLAT/CLON)...");
         std::vector<float> clat, clon;
-        if (!download_and_decode(hConnect, dom, run_tag, "clat", "time-invariant", "CLAT", clat) ||
-            !download_and_decode(hConnect, dom, run_tag, "clon", "time-invariant", "CLON", clon) ||
+        if (!download_and_decode(hConnect, dom, run_tag, "CLAT", 0, "PT000H00M.grib2", clat) ||
+            !download_and_decode(hConnect, dom, run_tag, "CLON", 0, "PT000H00M.grib2", clon) ||
             clat.size() != npts || clon.size() != npts)
         {
+            emit_log(std::string("dwd-icon: failed to download/decode CLAT/CLON for ") +
+                     (dom == Domain::Eu ? "ICON-EU" : "ICON-Global"));
             WinHttpCloseHandle(hConnect);
             return false;
         }
@@ -689,8 +698,7 @@ bool ensure_static_grid(Domain dom, const std::string &run_tag, HINTERNET hSessi
 
     // Download HHL half-levels in parallel batches from surface (max_lvl + 1) upward until min(HHL) >= kMaxSliceAltM
     std::vector<float> hhl_below;
-    if (!download_and_decode(hConnect, dom, run_tag, "hhl", "time-invariant", std::to_string(max_lvl + 1) + "_HHL",
-                             hhl_below))
+    if (!download_and_decode(hConnect, dom, run_tag, "HHL", max_lvl + 1, "PT000H00M.grib2", hhl_below))
     {
         emit_log("dwd-icon: failed to fetch/decode surface HHL " + std::to_string(max_lvl + 1));
         WinHttpCloseHandle(hConnect);
@@ -721,7 +729,7 @@ bool ensure_static_grid(Domain dom, const std::string &run_tag, HINTERNET hSessi
                 HINTERNET hConn = WinHttpConnect(hSession, L"opendata.dwd.de", INTERNET_DEFAULT_HTTPS_PORT, 0);
                 if (!hConn)
                     return;
-                if (download_and_decode(hConn, dom, run_tag, "hhl", "time-invariant", std::to_string(lvl) + "_HHL",
+                if (download_and_decode(hConn, dom, run_tag, "HHL", lvl, "PT000H00M.grib2",
                                         batch_hhl[static_cast<size_t>(b)]) &&
                     batch_hhl[static_cast<size_t>(b)].size() == npts)
                 {
@@ -792,9 +800,8 @@ bool find_best_cycle(HINTERNET hSession, Domain dom, int64_t target_utc_s, std::
         if (hr > 120)
             continue;
         const std::string tag = format_utc_tag(cyc);
-        char fbuf[8];
-        snprintf(fbuf, sizeof(fbuf), "%03d", hr);
-        const std::wstring wp = widen(build_dwd_path(dom, tag, "tot_prec", "single-level", std::string(fbuf) + "_TOT_PREC"));
+        const std::string step_file = format_step_file(hr);
+        const std::wstring wp = widen(build_dwd_path(dom, tag, "TOT_PREC", 0, step_file));
         if (http_request_dwd(hConnect, L"HEAD", wp, nullptr))
         {
             WinHttpCloseHandle(hConnect);
@@ -805,6 +812,15 @@ bool find_best_cycle(HINTERNET hSession, Domain dom, int64_t target_utc_s, std::
         }
     }
     WinHttpCloseHandle(hConnect);
+
+    static ULONGLONG last_fail_log_ms = 0;
+    const ULONGLONG now_ms = GetTickCount64();
+    if (now_ms - last_fail_log_ms >= 30000ULL)
+    {
+        last_fail_log_ms = now_ms;
+        emit_log(std::string("dwd-icon: no live cycle found for ") +
+                 (dom == Domain::Eu ? "ICON-EU" : "ICON-Global") + " on opendata.dwd.de");
+    }
     return false;
 }
 
@@ -813,10 +829,7 @@ bool cycle_step_available(HINTERNET hSession, Domain dom, const std::string &run
     HINTERNET hConnect = WinHttpConnect(hSession, L"opendata.dwd.de", INTERNET_DEFAULT_HTTPS_PORT, 0);
     if (!hConnect)
         return false;
-    char fbuf[8];
-    snprintf(fbuf, sizeof(fbuf), "%03d", fcst_hr);
-    const std::wstring wp =
-        widen(build_dwd_path(dom, run_tag, "tot_prec", "single-level", std::string(fbuf) + "_TOT_PREC"));
+    const std::wstring wp = widen(build_dwd_path(dom, run_tag, "TOT_PREC", 0, format_step_file(fcst_hr)));
     const bool ok = http_request_dwd(hConnect, L"HEAD", wp, nullptr);
     WinHttpCloseHandle(hConnect);
     return ok;
@@ -830,6 +843,7 @@ bool fetch_snapshot(HINTERNET hSession, Domain dom, int64_t cycle_utc_s, int fcs
     if (should_abort())
         return false;
 
+    const std::string step_cur = format_step_file(fcst_hr);
     char fbuf[8];
     snprintf(fbuf, sizeof(fbuf), "%03d", fcst_hr);
     const std::string fstr(fbuf);
@@ -888,8 +902,7 @@ bool fetch_snapshot(HINTERNET hSession, Domain dom, int64_t cycle_utc_s, int fcs
             if (j < n_lvls)
             {
                 const int lvl = sg.levels[j].level;
-                const std::string suf = fstr + "_" + std::to_string(lvl) + "_CLC";
-                if (!download_and_decode(hConn, dom, run_tag, "clc", "model-level", suf, grid) || grid.size() != npts)
+                if (!download_and_decode(hConn, dom, run_tag, "CLC", lvl, step_cur, grid) || grid.size() != npts)
                     continue;
                 const uint8_t *packed = sg.levels[j].packed.data();
                 const std::lock_guard lk(merge_mtx);
@@ -916,8 +929,7 @@ bool fetch_snapshot(HINTERNET hSession, Domain dom, int64_t cycle_utc_s, int fcs
             else if (j == job_tot_cur)
             {
                 std::vector<float> tmp;
-                if (download_and_decode(hConn, dom, run_tag, "tot_prec", "single-level", fstr + "_TOT_PREC", tmp) &&
-                    tmp.size() == npts)
+                if (download_and_decode(hConn, dom, run_tag, "TOT_PREC", 0, step_cur, tmp) && tmp.size() == npts)
                 {
                     const std::lock_guard lk(merge_mtx);
                     tot_cur = std::move(tmp);
@@ -926,11 +938,8 @@ bool fetch_snapshot(HINTERNET hSession, Domain dom, int64_t cycle_utc_s, int fcs
             }
             else if (j == job_tot_prev)
             {
-                char pbuf[8];
-                snprintf(pbuf, sizeof(pbuf), "%03d", prev_hr);
                 std::vector<float> tmp;
-                if (download_and_decode(hConn, dom, run_tag, "tot_prec", "single-level",
-                                        std::string(pbuf) + "_TOT_PREC", tmp) &&
+                if (download_and_decode(hConn, dom, run_tag, "TOT_PREC", 0, format_step_file(prev_hr), tmp) &&
                     tmp.size() == npts)
                 {
                     const std::lock_guard lk(merge_mtx);
@@ -970,7 +979,7 @@ bool fetch_snapshot(HINTERNET hSession, Domain dom, int64_t cycle_utc_s, int fcs
     next.ready = true;
     const bool has_prate = next.has_prate;
     out = std::move(next);
-    emit_log(std::string("dwd-icon: ") + (dom == Domain::Eu ? "ICON-EU (0.0625 deg)" : "ICON-Global (~13 km)") +
+    emit_log(std::string("dwd-icon: ") + (dom == Domain::Eu ? "ICON-EU (~6.5 km)" : "ICON-Global (~13 km)") +
              " ready (" + std::to_string(clc_ok.load()) + "/" + std::to_string(n_lvls) + " levels" +
              (has_prate ? ", +TOT_PREC" : "") + ", " + run_tag + " f" + fstr + ")");
     return true;
@@ -1311,6 +1320,10 @@ bool fill_grid_table(double lat_deg, double lon_deg, uint8_t *out)
     std::memcpy(out + 32, params1, sizeof(params1));
     std::memcpy(out + 48, params2, sizeof(params2));
 
+    const StaticGrid &sg = (dom == Domain::Eu) ? g_eu_static : g_gl_static;
+    if (!sg.ready)
+        return false;
+
     const size_t npts = g_prev.npts;
     for (int gy = 0; gy < grid_n; ++gy)
     {
@@ -1318,21 +1331,7 @@ bool fill_grid_table(double lat_deg, double lon_deg, uint8_t *out)
         for (int gx = 0; gx < grid_n; ++gx)
         {
             const double cell_lon = (clon + (gx - half_grid)) * step_deg;
-            size_t pt = 0;
-            if (dom == Domain::Eu)
-            {
-                const double lw = wrap_lon_180(cell_lon);
-                const int ix = std::clamp(static_cast<int>(std::lround((lw - kEuLonMin) / kEuStepDeg)), 0, kEuLonN - 1);
-                const int iy =
-                    std::clamp(static_cast<int>(std::lround((cell_lat - kEuLatMin) / kEuStepDeg)), 0, kEuLatN - 1);
-                pt = static_cast<size_t>(iy) * kEuLonN + static_cast<size_t>(ix);
-            }
-            else
-            {
-                if (!g_gl_static.ready)
-                    return false;
-                pt = find_nearest_icosahedral(g_gl_static, cell_lat, cell_lon);
-            }
+            const size_t pt = find_nearest_icosahedral(sg, cell_lat, cell_lon);
 
             const size_t cell_idx = static_cast<size_t>(gy) * grid_n + static_cast<size_t>(gx);
             float *dst = reinterpret_cast<float *>(out + 64 + cell_idx * kGridCellFloats * sizeof(float));
