@@ -1,4 +1,4 @@
-# ClearStream WX (`v0.1.2` Beta)
+# ClearStream WX (`v0.1.3` Beta)
 
 Standalone **dynamic live weather cloud and precipitation injector** for **Microsoft Flight Simulator 2024**, powered by **NOAA GFS** and **DWD ICON**.
 
