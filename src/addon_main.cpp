@@ -646,10 +646,18 @@ reshade::api::resource g_wet_upload_buf = {0};
 thread_local std::unordered_map<uint64_t, std::unordered_map<uint32_t, BoundSlot>> tl_gfx_tables;
 thread_local uint64_t tl_wet_gbuffer_cmd = 0;
 
+struct WetPendingTbl
+{
+    uint32_t param = 0;
+    reshade::api::descriptor_table tbl = {0};
+};
+thread_local std::unordered_map<uint64_t, std::vector<WetPendingTbl>> tl_wet_pending_tbls;
+
 struct WetUploadTarget
 {
     uint64_t buf = 0;
     uint64_t offset = 0;
+    uint32_t bits = 0;
 };
 std::mutex g_wet_exec_mutex;
 reshade::api::device *g_wet_exec_dev = nullptr;
@@ -1118,21 +1126,12 @@ void on_init_pipeline(reshade::api::device *, reshade::api::pipeline_layout, uin
         else if (subobjects[i].type == reshade::api::pipeline_subobject_type::pixel_shader)
         {
             const auto *sd = static_cast<const reshade::api::shader_desc *>(subobjects[i].data);
-            if (!sd->code || sd->code_size < 8)
+            static constexpr char kGbufMarker[] = "ph_base_gbuffer";
+            if (!sd->code || sd->code_size < sizeof(kGbufMarker) - 1)
                 continue;
             const auto *beg = static_cast<const char *>(sd->code);
             const auto *end = beg + sd->code_size;
-            auto has_marker = [&](const char *m, size_t mlen) {
-                return sd->code_size >= mlen && std::search(beg, end, m, m + mlen) != end;
-            };
-            static constexpr char kM1[] = "ph_base_gbuffer";
-            static constexpr char kM2[] = "ph_terrain";
-            static constexpr char kM3[] = "ps_deferredRendering";
-            static constexpr char kM4[] = "ph_bing_grass_gbuffer";
-            static constexpr char kM5[] = "ph_billboard_trees_gbuffer";
-            if (has_marker(kM1, sizeof(kM1) - 1) || has_marker(kM2, sizeof(kM2) - 1) ||
-                has_marker(kM3, sizeof(kM3) - 1) || has_marker(kM4, sizeof(kM4) - 1) ||
-                has_marker(kM5, sizeof(kM5) - 1))
+            if (std::search(beg, end, kGbufMarker, kGbufMarker + sizeof(kGbufMarker) - 1) != end)
             {
                 const std::lock_guard lock(g_pso_mutex);
                 g_gbuffer_psos[pso.handle] = true;
@@ -1143,7 +1142,7 @@ void on_init_pipeline(reshade::api::device *, reshade::api::pipeline_layout, uin
                 if (!g_wet_logged_first_pso)
                 {
                     g_wet_logged_first_pso = true;
-                    log_msg("discovered surface/deferred pixel PSO (0x%llx, %zu bytes)",
+                    log_msg("discovered ph_base_gbuffer pixel PSO (0x%llx, %zu bytes)",
                             static_cast<unsigned long long>(pso.handle), sd->code_size);
                 }
             }
@@ -2042,7 +2041,7 @@ void capture_gbuffer_cb1(reshade::api::command_list *cmd, uint64_t cmd_native)
     update_tracking_cb();
     tl_gfx_tables.clear();
     tl_wet_pending_cmd = 0;
-    log_msg("captured graphics GlobalCB cleanly: param=%u mask=0x%llx slot=%u buf=0x%llx off=%llu size=%llu heap=%s",
+    log_msg("captured ph_base_gbuffer GlobalCB cleanly: param=%u mask=0x%llx slot=%u buf=0x%llx off=%llu size=%llu heap=%s",
             found_param, static_cast<unsigned long long>(param_mask), found_slot,
             static_cast<unsigned long long>(found_cb.buf), static_cast<unsigned long long>(found_cb.offset),
             static_cast<unsigned long long>(found_cb.size), needs_barrier ? "default" : "upload");
@@ -2052,29 +2051,30 @@ void write_wetness_to_upload_cb(reshade::api::device *dev, uint64_t buf_handle, 
                                 uint64_t param_mask)
 {
     constexpr uint64_t kWetByteOffset = 26ULL * 16ULL + 12ULL;  // cb1[26].w
-    const bool first_log = !g_wet_logged_patch.load(std::memory_order_relaxed);
-    const bool want_nz_log = (target_wet > 0.01f) && !g_wet_logged_nonzero.load(std::memory_order_relaxed);
-    const auto access = (first_log || want_nz_log) ? reshade::api::map_access::read_write
-                                                   : reshade::api::map_access::write_only;
     void *p_raw = nullptr;
-    if (dev->map_buffer_region({ buf_handle }, 0, UINT64_MAX, access, &p_raw) && p_raw)
-    {
-        uint8_t *dst = static_cast<uint8_t *>(p_raw) + buf_offset + kWetByteOffset;
-        float stock_wet = 0.0f;
-        if (first_log || want_nz_log)
-            std::memcpy(&stock_wet, dst, 4);
+    if (!dev->map_buffer_region({ buf_handle }, 0, UINT64_MAX, reshade::api::map_access::read_write, &p_raw) || !p_raw)
+        return;
+
+    uint8_t *dst = static_cast<uint8_t *>(p_raw) + buf_offset + kWetByteOffset;
+    float stock_wet = 0.0f;
+    std::memcpy(&stock_wet, dst, 4);
+
+    const bool sane_stock = std::isfinite(stock_wet) && stock_wet >= 0.0f && stock_wet <= 10.0f;
+    const bool apply = sane_stock && (target_wet > stock_wet);
+    if (apply)
         std::memcpy(dst, &target_wet, 4);
-        dev->unmap_buffer_region({ buf_handle });
-        if (first_log && !g_wet_logged_patch.exchange(true, std::memory_order_relaxed))
-        {
-            log_msg("ground wetness CB patch active (upload): stock cb1[26].w=%.3f -> ClearStream=%.3f params=0x%llx",
-                    stock_wet, target_wet, static_cast<unsigned long long>(param_mask));
-        }
-        if (want_nz_log && !g_wet_logged_nonzero.exchange(true, std::memory_order_relaxed))
-        {
-            log_msg("ground wetness CB patch >0 active: stock cb1[26].w=%.3f -> ClearStream=%.3f params=0x%llx",
-                    stock_wet, target_wet, static_cast<unsigned long long>(param_mask));
-        }
+    dev->unmap_buffer_region({ buf_handle });
+
+    if (sane_stock && !g_wet_logged_patch.exchange(true, std::memory_order_relaxed))
+    {
+        log_msg("ground wetness CB patch active (upload): stock cb1[26].w=%.3f -> %s=%.3f params=0x%llx",
+                stock_wet, apply ? "ClearStream" : "kept-stock", apply ? target_wet : stock_wet,
+                static_cast<unsigned long long>(param_mask));
+    }
+    if (apply && target_wet > 0.01f && !g_wet_logged_nonzero.exchange(true, std::memory_order_relaxed))
+    {
+        log_msg("ground wetness CB patch >0 active: stock cb1[26].w=%.3f -> ClearStream=%.3f params=0x%llx",
+                stock_wet, target_wet, static_cast<unsigned long long>(param_mask));
     }
 }
 
@@ -2088,24 +2088,7 @@ void patch_wetness_table(reshade::api::command_list *cmd, uint32_t param, reshad
         return;
 
     const uint64_t cmd_native = cmd->get_native();
-    const uint64_t epoch = g_cb_4864_epoch.load(std::memory_order_acquire);
     const uint32_t target_bits = g_wet_target_bits.load(std::memory_order_acquire);
-
-    struct WetSlotCache
-    {
-        uint64_t cmd = 0;
-        uint64_t heap = 0;
-        uint32_t off = 0;
-        uint64_t epoch = 0;
-        uint32_t bits = 0;
-    };
-    thread_local std::array<WetSlotCache, 16> tl_slot_cache{};
-    thread_local uint32_t tl_slot_next = 0;
-    for (const auto &e : tl_slot_cache)
-    {
-        if (e.cmd == cmd_native && e.heap == heap.handle && e.off == off && e.epoch == epoch && e.bits == target_bits)
-            return;
-    }
 
     constexpr uint64_t kWetByteOffset = 26ULL * 16ULL + 12ULL;  // cb1[26].w
     CbBinding cb{};
@@ -2141,45 +2124,46 @@ void patch_wetness_table(reshade::api::command_list *cmd, uint32_t param, reshad
         }
     }
 
-    tl_slot_cache[tl_slot_next++ & 15u] = { cmd_native, heap.handle, off, epoch, target_bits };
-
-    struct WetBufCache
-    {
-        uint64_t cmd = 0;
-        uint64_t buf = 0;
-        uint64_t off = 0;
-        uint32_t bits = 0;
-    };
-    thread_local std::array<WetBufCache, 16> tl_buf_cache{};
-    thread_local uint32_t tl_buf_next = 0;
-    for (const auto &e : tl_buf_cache)
-    {
-        if (e.cmd == cmd_native && e.buf == cb.buf && e.off == cb.offset && e.bits == target_bits)
-            return;
-    }
-    tl_buf_cache[tl_buf_next++ & 15u] = { cmd_native, cb.buf, cb.offset, target_bits };
-
     const float target_wet = std::bit_cast<float>(target_bits);
     const uint64_t mask = g_wet_param_mask.load(std::memory_order_relaxed);
 
     if (buf_info.is_upload)
     {
-        write_wetness_to_upload_cb(dev, cb.buf, cb.offset, target_wet, mask);
-        const std::lock_guard wlock(g_wet_exec_mutex);
-        auto &vec = g_cmd_wet_uploads[cmd_native];
-        bool seen = false;
-        for (const auto &t : vec)
+        bool already_recorded = false;
         {
-            if (t.buf == cb.buf && t.offset == cb.offset)
+            const std::lock_guard wlock(g_wet_exec_mutex);
+            auto &vec = g_cmd_wet_uploads[cmd_native];
+            for (auto &t : vec)
             {
-                seen = true;
-                break;
+                if (t.buf == cb.buf && t.offset == cb.offset)
+                {
+                    if (t.bits == target_bits)
+                        already_recorded = true;
+                    else
+                        t.bits = target_bits;
+                    break;
+                }
+            }
+            if (!already_recorded && vec.size() < 64u)
+            {
+                bool has_entry = false;
+                for (const auto &t : vec)
+                {
+                    if (t.buf == cb.buf && t.offset == cb.offset)
+                    {
+                        has_entry = true;
+                        break;
+                    }
+                }
+                if (!has_entry)
+                    vec.push_back({ cb.buf, cb.offset, target_bits });
             }
         }
-        if (!seen && vec.size() < 64u)
-            vec.push_back({ cb.buf, cb.offset });
+        if (already_recorded)
+            return;
+        write_wetness_to_upload_cb(dev, cb.buf, cb.offset, target_wet, mask);
     }
-    else if (buf_info.is_default && g_wet_upload_buf.handle != 0)
+    else if (buf_info.is_default && g_wet_upload_buf.handle != 0 && target_wet > 0.0f)
     {
         void *up_raw = nullptr;
         if (dev->map_buffer_region(g_wet_upload_buf, 0, 16, reshade::api::map_access::write_only, &up_raw) && up_raw)
@@ -2209,6 +2193,8 @@ void on_reset_command_list(reshade::api::command_list *cmd)
         tl_wet_pending_cmd = 0;
     if (!tl_gfx_tables.empty())
         tl_gfx_tables.erase(native);
+    if (!tl_wet_pending_tbls.empty())
+        tl_wet_pending_tbls.erase(native);
     {
         const std::lock_guard wlock(g_wet_exec_mutex);
         if (!g_cmd_wet_uploads.empty())
@@ -2250,19 +2236,42 @@ void on_execute_command_list(reshade::api::command_queue *queue, reshade::api::c
 void on_bind_pipeline(reshade::api::command_list *cmd, reshade::api::pipeline_stage stages, reshade::api::pipeline pso)
 {
     if ((stages & reshade::api::pipeline_stage::pixel_shader) == reshade::api::pipeline_stage::pixel_shader &&
-        !g_wet_capture_done.load(std::memory_order_relaxed) &&
-        g_has_gbuffer_pso.load(std::memory_order_relaxed) &&
-        g_session_active.load(std::memory_order_relaxed))
+        g_has_gbuffer_pso.load(std::memory_order_relaxed))
     {
-        const uint64_t native = cmd->get_native();
-        if (is_gbuffer_pso(pso.handle))
+        const bool wet_captured = g_wet_capture_done.load(std::memory_order_relaxed);
+        const bool wet_on = wet_captured ? g_wet_override_active.load(std::memory_order_relaxed)
+                                         : g_session_active.load(std::memory_order_relaxed);
+        if (wet_on)
         {
-            tl_wet_pending_cmd = native;
-            capture_gbuffer_cb1(cmd, native);
-        }
-        else if (tl_wet_pending_cmd == native)
-        {
-            tl_wet_pending_cmd = 0;
+            const uint64_t native = cmd->get_native();
+            if (is_gbuffer_pso(pso.handle))
+            {
+                if (!wet_captured)
+                {
+                    tl_wet_pending_cmd = native;
+                    capture_gbuffer_cb1(cmd, native);
+                }
+                else
+                {
+                    tl_wet_gbuffer_cmd = native;
+                    const auto pit = tl_wet_pending_tbls.find(native);
+                    if (pit != tl_wet_pending_tbls.end() && !pit->second.empty())
+                    {
+                        for (const auto &pt : pit->second)
+                        {
+                            if (pt.tbl.handle != 0)
+                                patch_wetness_table(cmd, pt.param, pt.tbl);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                if (tl_wet_gbuffer_cmd == native)
+                    tl_wet_gbuffer_cmd = 0;
+                if (tl_wet_pending_cmd == native)
+                    tl_wet_pending_cmd = 0;
+            }
         }
     }
 
@@ -2330,15 +2339,33 @@ void on_bind_descriptor_tables(reshade::api::command_list *cmd, reshade::api::sh
         }
         else if (g_wet_override_active.load(std::memory_order_relaxed))
         {
+            const uint64_t cmd_native = cmd->get_native();
             const uint64_t pmask = g_wet_param_mask.load(std::memory_order_relaxed);
-            const bool scanning = (GetTickCount64() < g_wet_scan_until_ms.load(std::memory_order_relaxed));
+            const bool gbuf_active = (tl_wet_gbuffer_cmd == cmd_native);
+            const bool in_scan = (GetTickCount64() < g_wet_scan_until_ms.load(std::memory_order_relaxed));
+            auto &vec = tl_wet_pending_tbls[cmd_native];
             for (uint32_t i = 0; i < count; ++i)
             {
                 const uint32_t param = first + i;
                 if (param >= 64u || tables[i].handle == 0)
                     continue;
-                if (scanning || (pmask & (1ULL << param)) != 0)
-                    patch_wetness_table(cmd, param, tables[i]);
+                if ((pmask & (1ULL << param)) != 0 || (in_scan && param < 32u))
+                {
+                    bool updated = false;
+                    for (auto &pt : vec)
+                    {
+                        if (pt.param == param)
+                        {
+                            pt.tbl = tables[i];
+                            updated = true;
+                            break;
+                        }
+                    }
+                    if (!updated && vec.size() < 16u)
+                        vec.push_back({ param, tables[i] });
+                    if (gbuf_active)
+                        patch_wetness_table(cmd, param, tables[i]);
+                }
             }
         }
     }
