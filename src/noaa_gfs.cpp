@@ -531,7 +531,7 @@ std::string gfs_path_for(int64_t cycle_utc_s, int fcst_hr, std::string &run_tag_
 
 bool download_gfs_snapshot(int64_t cycle_utc_s, int fcst_hr, GlobalData &out)
 {
-    HINTERNET hSession = WinHttpOpen(L"ClearStreamWX/0.1.3", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+    HINTERNET hSession = WinHttpOpen(L"ClearStreamWX/0.2.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
                                      WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession)
         return false;
@@ -688,7 +688,7 @@ bool download_gfs_snapshot(int64_t cycle_utc_s, int fcst_hr, GlobalData &out)
 // Find latest published GFS cycle <= target_utc_s (walking back 6h steps).
 int64_t find_cycle_for(int64_t target_utc_s)
 {
-    HINTERNET hSession = WinHttpOpen(L"ClearStreamWX/0.1.3", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+    HINTERNET hSession = WinHttpOpen(L"ClearStreamWX/0.2.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
                                      WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession)
         return 0;

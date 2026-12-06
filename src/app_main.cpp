@@ -147,7 +147,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                                   CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
 
         int y = 16;
-        add_ctrl(hwnd, L"STATIC", L"ClearStream WX v0.1.3 — Live Weather Controller", SS_LEFT, 18, y, 440, 24, 0, g_bold_font);
+        add_ctrl(hwnd, L"STATIC", L"ClearStream WX v0.2.0 — Live Weather Controller", SS_LEFT, 18, y, 440, 24, 0, g_bold_font);
         y += 30;
         add_ctrl(hwnd, L"STATIC", L"Initializing...", SS_LEFT, 18, y, 440, 38, ID_LBL_STATUS);
         y += 46;
@@ -321,7 +321,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow)
 
     RECT rc = { 0, 0, 480, 524 };
     AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
-    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"ClearStream WX v0.1.3",
+    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"ClearStream WX v0.2.0",
                              WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT,
                              rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, hInst, nullptr);
     ShowWindow(g_hwnd, nShow);

@@ -1217,7 +1217,7 @@ int64_t current_target_utc_s()
 void worker()
 {
     HINTERNET hSession =
-        WinHttpOpen(L"ClearStreamWX/0.1.3", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+        WinHttpOpen(L"ClearStreamWX/0.2.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
                     WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession)
     {

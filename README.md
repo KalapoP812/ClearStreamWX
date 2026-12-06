@@ -1,13 +1,13 @@
-# ClearStream WX (`v0.1.3` Beta)
+# ClearStream WX (`v0.2.0` Beta)
 
-Standalone **dynamic live weather cloud and precipitation injector** for **Microsoft Flight Simulator 2024**, powered by **NOAA GFS** and **DWD ICON**.
+Standalone **dynamic live weather cloud, precipitation, snow cover, and ground wetness injector** for **Microsoft Flight Simulator 2024**, powered by **NOAA GFS** and **DWD ICON**.
 
 > [!IMPORTANT]
 > **True Dynamic Weather — Not a Global Preset**
 > ClearStream WX does **not** apply a static global weather preset. It downloads real-world Numerical Weather Prediction (NWP) 3D model grids and continuously generates spatially varying `256×256×32` cloud volume maps and `256×256` surface precipitation maps locked to real-world coordinates around your aircraft as you fly.
 
 > [!WARNING]
-> **Beta Software (`v0.1`)**
+> **Beta Software (`v0.2`)**
 > ClearStream WX is in early **beta** and may still contain bugs or rough edges:
 > - **DWD ICON** downloads large icosahedral coordinate/height tables and multi-level GRIB2 grids on startup or region switches, so **ICON takes noticeably longer to initialize** than NOAA GFS (especially on first load or when switching into ICON-EU).
 > - Some edge cases during rapid movements, weather transitions, or simulator updates may still occur. Check `%LOCALAPPDATA%\ClearStreamWX\clearstream.log` if anything looks off.
@@ -21,6 +21,8 @@ Standalone **dynamic live weather cloud and precipitation injector** for **Micro
 - **Shader-Clean Injection:** Injects directly into MSFS 2024's weather-map GPU textures via ReShade's D3D12 Add-on API without modifying or patching game shaders.
 - **Instant Restore:** Toggling dynamic injection off (or leaving a flight session) restores MSFS 2024's stock live weather maps from GPU backup.
 - **Live & Historical Time:** Supports real-time forecasts as well as **24h Historical Weather** synced to the simulator's UTC clock (`ZULU TIME`).
+- **ICON Snow Cover Injection (Experimental):** Replaces MSFS 2024's snow cover with DWD ICON `H_SNOW` data (`ch_snowIceBlend`).
+- **Persistent Ground Wetness & Drying (Experimental):** Models surface moisture accumulation and weather-driven evaporation using past 6-hour `TOT_PREC` and live temperature, humidity, wind, cloud cover, and solar elevation (`cb1[26].w`).
 
 ---
 
