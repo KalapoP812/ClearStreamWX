@@ -89,9 +89,11 @@ uint32_t g_last_seq = 0;
 std::atomic<bool> g_sim_connected{false};
 std::atomic<bool> g_session_active{false};
 std::atomic<bool> g_session_reset_backup{false};
+std::atomic<bool> g_snow_session_reset_backup{false};
 std::atomic<bool> g_dyn_enabled{false};
 std::atomic<bool> g_hook_active{false};
 std::atomic<bool> g_capture_done{false};
+std::atomic<bool> g_snow_capture_done{false};
 std::atomic<bool> g_tracking_cb{false};
 std::atomic<int> g_sim_cam_state{0};
 std::atomic<double> g_plane_lat{NAN};
@@ -102,6 +104,7 @@ std::atomic<uint32_t> g_active_grid_n{0};
 std::string g_provider_status = "Idle";
 std::atomic<uint64_t> g_settings_ver{1};
 std::atomic<bool> g_redirect_backups{false};
+std::atomic<bool> g_redirect_snow_backups{false};
 std::atomic<double> g_cb_lat{NAN};
 std::atomic<double> g_cb_lon{NAN};
 std::condition_variable g_build_cv;
@@ -114,7 +117,7 @@ void wake_builder()
 
 void update_tracking_cb()
 {
-    const bool en = g_capture_done.load(std::memory_order_relaxed) &&
+    const bool en = (g_capture_done.load(std::memory_order_relaxed) || g_snow_capture_done.load(std::memory_order_relaxed)) &&
                     g_session_active.load(std::memory_order_relaxed) &&
                     g_dyn_enabled.load(std::memory_order_relaxed);
     g_tracking_cb.store(en, std::memory_order_release);
@@ -138,10 +141,10 @@ void sync_ipc()
             g_settings_ver.fetch_add(1, std::memory_order_relaxed);
             update_tracking_cb();
             changed = true;
-            log_msg("settings updated: dyn=%d prov=%u eu=%d hist=%d scatter=%.2f blend=%.2f smooth=%.2f struct=%.2f",
-                    g_settings.dynamic_clouds, static_cast<unsigned>(g_settings.provider), g_settings.icon_eu,
-                    g_settings.historical, g_settings.scatter, g_settings.cell_blend, g_settings.grid_smooth,
-                    g_settings.cloud_structure);
+    log_msg("settings updated: dyn=%d prov=%u eu=%d snow=%d hist=%d scatter=%.2f blend=%.2f smooth=%.2f struct=%.2f",
+            g_settings.dynamic_clouds, static_cast<unsigned>(g_settings.provider), g_settings.icon_eu,
+            g_settings.inject_snow, g_settings.historical, g_settings.scatter, g_settings.cell_blend,
+            g_settings.grid_smooth, g_settings.cloud_structure);
         }
 
         st->sim_connected = g_sim_connected.load(std::memory_order_relaxed) ? 1u : 0u;
@@ -246,11 +249,13 @@ void set_session_active_state(bool active, const char *why, int cam, double lat,
     if (active)
     {
         g_session_reset_backup.store(true, std::memory_order_release);
+        g_snow_session_reset_backup.store(true, std::memory_order_release);
         log_msg("intent [session]: entered flight session (%s, cam=%d, lat=%.3f, lon=%.3f)", why, cam, lat, lon);
     }
     else
     {
         g_redirect_backups.store(false, std::memory_order_release);
+        g_redirect_snow_backups.store(false, std::memory_order_release);
         g_cb_lat.store(NAN, std::memory_order_relaxed);
         g_cb_lon.store(NAN, std::memory_order_relaxed);
         g_active_grid_n.store(0, std::memory_order_relaxed);
@@ -482,6 +487,12 @@ std::atomic<uint64_t> g_fast_cloud_pso{0};
 thread_local uint64_t tl_cloud_cmd = 0;
 std::atomic<uint64_t> g_active_cloud_cmd{0};
 
+std::unordered_map<uint64_t, bool> g_snow_psos;
+std::atomic<bool> g_has_snow_pso{false};
+std::atomic<uint64_t> g_fast_snow_pso{0};
+thread_local uint64_t tl_snow_cmd = 0;
+std::atomic<uint64_t> g_active_snow_cmd{0};
+
 // Pre-capture GPU descriptor/resource state (idle once g_capture_done == true)
 std::mutex g_gpu_mutex;
 std::unordered_map<uint64_t, uint64_t> g_view_to_res;
@@ -575,18 +586,42 @@ uint32_t g_cb1_slot = UINT32_MAX;  // Global (4864 B)
 uint32_t g_cb2_slot = UINT32_MAX;  // PostProcess (256 B)
 std::atomic<uint64_t> g_cb1_expected_size{0};
 std::atomic<uint64_t> g_cb2_expected_size{0};
+std::atomic<uint64_t> g_snow_cb1_expected_size{0};
+std::atomic<uint64_t> g_snow_cb2_expected_size{0};
 CbBinding g_last_cb1{};
 CbBinding g_last_cb2{};
 bool g_cb1_needs_barrier = false;
 bool g_cb2_needs_barrier = false;
 
-bool matches_target_cb_size(uint64_t sz, uint64_t s1, uint64_t s2)
+bool pre_capture_pending()
+{
+    if (!g_capture_done.load(std::memory_order_relaxed))
+        return true;
+    return !g_snow_capture_done.load(std::memory_order_relaxed) && g_has_snow_pso.load(std::memory_order_relaxed);
+}
+
+bool is_supported_snow_fmt(reshade::api::format fmt)
+{
+    return fmt == reshade::api::format::r8_unorm || fmt == reshade::api::format::r16_unorm ||
+           fmt == reshade::api::format::r16_float || fmt == reshade::api::format::r32_float ||
+           fmt == reshade::api::format::r8g8_unorm || fmt == reshade::api::format::r16g16_unorm ||
+           fmt == reshade::api::format::r16g16_float || fmt == reshade::api::format::r8g8b8a8_unorm ||
+           fmt == reshade::api::format::b8g8r8a8_unorm || fmt == reshade::api::format::r32g32b32a32_float;
+}
+
+bool matches_target_cb_size(uint64_t sz, uint64_t s1, uint64_t s2, uint64_t s3, uint64_t s4)
 {
     if (sz == UINT64_MAX)
         return true;
     if (s1 == 0 || s2 == 0)
         return true;
-    return sz == s1 || sz == s2;
+    if (sz == s1 || sz == s2)
+        return true;
+    if (s3 != 0 && sz == s3)
+        return true;
+    if (s4 != 0 && sz == s4)
+        return true;
+    return false;
 }
 
 bool is_cb_descriptor(reshade::api::descriptor_type t)
@@ -631,15 +666,63 @@ struct CapturedTargets
     std::array<reshade::api::resource, 2> backup_rain = {{ {0}, {0} }};
     reshade::api::format cloud_fmt = reshade::api::format::unknown;
     reshade::api::format rain_fmt = reshade::api::format::unknown;
+
+    std::array<reshade::api::resource, 2> snow_maps = {{ {0}, {0} }};
+    std::array<reshade::api::resource, 2> backup_snow = {{ {0}, {0} }};
+    reshade::api::format snow_fmt = reshade::api::format::unknown;
+    uint32_t snow_w = 0;
+    uint32_t snow_h = 0;
 } g_targets;
 
 reshade::api::resource g_upload_buf = {0};
+reshade::api::resource g_snow_upload_buf = {0};
+uint64_t g_snow_upload_buf_bytes = 0;
 reshade::api::resource g_cb_readback = {0};
 reshade::api::device *g_upload_dev = nullptr;
 constexpr uint64_t kUploadCloudBytes = 256u * 256u * 32u * 4u;  // worst-case 8 MB slice offset
 constexpr uint64_t kUploadRainBytes = 256u * 256u * 16u;        // worst-case 1 MB
 constexpr uint64_t kUploadTotalBytes = kUploadCloudBytes + kUploadRainBytes;
 constexpr uint64_t kCbReadbackBytes = 1024u;
+
+uint32_t g_snow_cb_param = UINT32_MAX;
+uint32_t g_snow_cb1_slot = UINT32_MAX;
+uint32_t g_snow_cb2_slot = UINT32_MAX;
+CbBinding g_snow_last_cb1{};
+CbBinding g_snow_last_cb2{};
+bool g_snow_cb1_needs_barrier = false;
+bool g_snow_cb2_needs_barrier = false;
+bool g_snow_logged_cb = false;
+bool g_snow_logged_target = false;
+bool g_snow_backup_initialized = false;
+bool g_snow_injected_active = false;
+bool g_snow_gpu_upload_pending = false;
+ULONGLONG g_snow_last_cb_read_ms = 0;
+CbBinding g_snow_last_read_cb1{};
+CbBinding g_snow_last_read_cb2{};
+CbTransform g_snow_last_read_cb{};
+
+std::mutex g_snow_transform_mutex;
+CbTransform g_snow_cb_snap;
+std::atomic<uint64_t> g_snow_cb_snap_seq{0};
+
+std::mutex g_snow_staging_mutex;
+std::vector<uint8_t> g_snow_staging;
+reshade::api::format g_snow_staging_fmt = reshade::api::format::unknown;
+uint32_t g_snow_staging_w = 0;
+uint32_t g_snow_staging_h = 0;
+uint32_t g_snow_staging_row_len = 0;
+double g_snow_staging_lat = NAN;
+double g_snow_staging_lon = NAN;
+CbTransform g_snow_staging_cb{};
+uint64_t g_snow_staging_cb_seq = 0;
+std::atomic<uint64_t> g_snow_staging_ready_seq{0};
+uint64_t g_snow_uploaded_seq = 0;
+double g_snow_uploaded_lat = NAN;
+double g_snow_uploaded_lon = NAN;
+CbTransform g_snow_uploaded_cb{};
+std::vector<uint8_t> g_snow_sync_grid_table(cswx::kMaxGridTableBytes);
+std::vector<uint8_t> g_snow_sync_buf;
+uint32_t g_snow_sync_row_len = 0;
 
 bool g_cb_copy_pending = false;
 ULONGLONG g_cb_copy_ms = 0;
@@ -692,20 +775,31 @@ bool is_cloud_pso(uint64_t handle)
     return g_cloud_psos.find(handle) != g_cloud_psos.end();
 }
 
+bool is_snow_pso(uint64_t handle)
+{
+    if (handle == 0 || !g_has_snow_pso.load(std::memory_order_relaxed))
+        return false;
+    if (handle == g_fast_snow_pso.load(std::memory_order_relaxed))
+        return true;
+    const std::lock_guard lock(g_pso_mutex);
+    return g_snow_psos.find(handle) != g_snow_psos.end();
+}
+
 void on_init_pipeline(reshade::api::device *, reshade::api::pipeline_layout, uint32_t count,
                       const reshade::api::pipeline_subobject *subobjects, reshade::api::pipeline pso)
 {
-    static constexpr char kMarker[] = "ch_cloudDensity";
+    static constexpr char kCloudMarker[] = "ch_cloudDensity";
+    static constexpr char kSnowMarker[] = "ch_snowIceBlend";
     for (uint32_t i = 0; i < count; ++i)
     {
         if (subobjects[i].type != reshade::api::pipeline_subobject_type::compute_shader || !subobjects[i].data)
             continue;
         const auto *sd = static_cast<const reshade::api::shader_desc *>(subobjects[i].data);
-        if (!sd->code || sd->code_size < sizeof(kMarker) - 1)
+        if (!sd->code || sd->code_size < sizeof(kCloudMarker) - 1)
             continue;
         const auto *beg = static_cast<const char *>(sd->code);
         const auto *end = beg + sd->code_size;
-        if (std::search(beg, end, kMarker, kMarker + sizeof(kMarker) - 1) != end)
+        if (std::search(beg, end, kCloudMarker, kCloudMarker + sizeof(kCloudMarker) - 1) != end)
         {
             const std::lock_guard lock(g_pso_mutex);
             g_cloud_psos[pso.handle] = true;
@@ -715,19 +809,38 @@ void on_init_pipeline(reshade::api::device *, reshade::api::pipeline_layout, uin
             log_msg("discovered ch_cloudDensity compute PSO (0x%llx, %zu bytes)",
                     static_cast<unsigned long long>(pso.handle), sd->code_size);
         }
+        else if (std::search(beg, end, kSnowMarker, kSnowMarker + sizeof(kSnowMarker) - 1) != end)
+        {
+            const std::lock_guard lock(g_pso_mutex);
+            g_snow_psos[pso.handle] = true;
+            if (g_fast_snow_pso.load(std::memory_order_relaxed) == 0)
+                g_fast_snow_pso.store(pso.handle, std::memory_order_relaxed);
+            g_has_snow_pso.store(true, std::memory_order_relaxed);
+            log_msg("discovered ch_snowIceBlend compute PSO (0x%llx, %zu bytes)",
+                    static_cast<unsigned long long>(pso.handle), sd->code_size);
+        }
     }
 }
 
 void on_destroy_pipeline(reshade::api::device *, reshade::api::pipeline pso)
 {
-    if (!g_has_cloud_pso.load(std::memory_order_relaxed))
+    if (!g_has_cloud_pso.load(std::memory_order_relaxed) && !g_has_snow_pso.load(std::memory_order_relaxed))
         return;
     const std::lock_guard lock(g_pso_mutex);
-    g_cloud_psos.erase(pso.handle);
-    if (g_fast_cloud_pso.load(std::memory_order_relaxed) == pso.handle)
-        g_fast_cloud_pso.store(g_cloud_psos.empty() ? 0 : g_cloud_psos.begin()->first, std::memory_order_relaxed);
-    if (g_cloud_psos.empty())
-        g_has_cloud_pso.store(false, std::memory_order_relaxed);
+    if (g_cloud_psos.erase(pso.handle) > 0)
+    {
+        if (g_fast_cloud_pso.load(std::memory_order_relaxed) == pso.handle)
+            g_fast_cloud_pso.store(g_cloud_psos.empty() ? 0 : g_cloud_psos.begin()->first, std::memory_order_relaxed);
+        if (g_cloud_psos.empty())
+            g_has_cloud_pso.store(false, std::memory_order_relaxed);
+    }
+    if (g_snow_psos.erase(pso.handle) > 0)
+    {
+        if (g_fast_snow_pso.load(std::memory_order_relaxed) == pso.handle)
+            g_fast_snow_pso.store(g_snow_psos.empty() ? 0 : g_snow_psos.begin()->first, std::memory_order_relaxed);
+        if (g_snow_psos.empty())
+            g_has_snow_pso.store(false, std::memory_order_relaxed);
+    }
 }
 
 void on_init_device(reshade::api::device *dev)
@@ -768,6 +881,10 @@ void on_destroy_device(reshade::api::device *dev)
         g_fast_cloud_pso.store(0, std::memory_order_relaxed);
         g_has_cloud_pso.store(false, std::memory_order_relaxed);
         g_active_cloud_cmd.store(0, std::memory_order_relaxed);
+        g_snow_psos.clear();
+        g_fast_snow_pso.store(0, std::memory_order_relaxed);
+        g_has_snow_pso.store(false, std::memory_order_relaxed);
+        g_active_snow_cmd.store(0, std::memory_order_relaxed);
     }
     {
         const std::lock_guard lock(g_cb_mutex);
@@ -781,6 +898,15 @@ void on_destroy_device(reshade::api::device *dev)
         g_cb2_slot = UINT32_MAX;
         g_cb1_expected_size.store(0, std::memory_order_relaxed);
         g_cb2_expected_size.store(0, std::memory_order_relaxed);
+        g_snow_cb1_expected_size.store(0, std::memory_order_relaxed);
+        g_snow_cb2_expected_size.store(0, std::memory_order_relaxed);
+        g_snow_cb_param = UINT32_MAX;
+        g_snow_cb1_slot = UINT32_MAX;
+        g_snow_cb2_slot = UINT32_MAX;
+        g_snow_last_cb1 = {};
+        g_snow_last_cb2 = {};
+        g_snow_cb1_needs_barrier = false;
+        g_snow_cb2_needs_barrier = false;
         g_last_cb1 = {};
         g_last_cb2 = {};
         g_cb1_needs_barrier = false;
@@ -791,11 +917,17 @@ void on_destroy_device(reshade::api::device *dev)
         const std::lock_guard lock(g_transform_mutex);
         g_cb_snap = {};
     }
+    {
+        const std::lock_guard lock(g_snow_transform_mutex);
+        g_snow_cb_snap = {};
+    }
     const std::lock_guard lock(g_gpu_mutex);
     if (dev == g_upload_dev)
     {
         if (g_upload_buf.handle != 0)
             dev->destroy_resource(g_upload_buf);
+        if (g_snow_upload_buf.handle != 0)
+            dev->destroy_resource(g_snow_upload_buf);
         if (g_cb_readback.handle != 0)
             dev->destroy_resource(g_cb_readback);
         for (auto &b : g_targets.backup_cloud)
@@ -804,11 +936,17 @@ void on_destroy_device(reshade::api::device *dev)
         for (auto &b : g_targets.backup_rain)
             if (b.handle != 0)
                 dev->destroy_resource(b);
+        for (auto &b : g_targets.backup_snow)
+            if (b.handle != 0)
+                dev->destroy_resource(b);
         g_upload_buf = {0};
+        g_snow_upload_buf = {0};
+        g_snow_upload_buf_bytes = 0;
         g_cb_readback = {0};
         g_upload_dev = nullptr;
     }
     g_capture_done.store(false, std::memory_order_relaxed);
+    g_snow_capture_done.store(false, std::memory_order_relaxed);
     update_tracking_cb();
     g_targets = {};
     g_uploaded_seq = 0;
@@ -823,7 +961,21 @@ void on_destroy_device(reshade::api::device *dev)
     g_last_read_cb1 = {};
     g_last_read_cb2 = {};
     g_last_read_cb = {};
+    g_snow_uploaded_seq = 0;
+    g_snow_uploaded_lat = NAN;
+    g_snow_uploaded_lon = NAN;
+    g_snow_uploaded_cb = {};
+    g_snow_backup_initialized = false;
+    g_snow_injected_active = false;
+    g_snow_gpu_upload_pending = false;
+    g_snow_last_cb_read_ms = 0;
+    g_snow_last_read_cb1 = {};
+    g_snow_last_read_cb2 = {};
+    g_snow_last_read_cb = {};
+    g_snow_logged_cb = false;
+    g_snow_logged_target = false;
     g_redirect_backups.store(false, std::memory_order_relaxed);
+    g_redirect_snow_backups.store(false, std::memory_order_relaxed);
     g_logged_cb_transform = false;
     g_logged_cb_mode = false;
     g_logged_target = false;
@@ -838,6 +990,14 @@ void on_destroy_device(reshade::api::device *dev)
         g_staging_lon = NAN;
         g_staging_ready_seq.store(0, std::memory_order_relaxed);
     }
+    {
+        const std::lock_guard sst_lock(g_snow_staging_mutex);
+        g_snow_staging_cb = {};
+        g_snow_staging_cb_seq = 0;
+        g_snow_staging_lat = NAN;
+        g_snow_staging_lon = NAN;
+        g_snow_staging_ready_seq.store(0, std::memory_order_relaxed);
+    }
     g_view_to_res.clear();
     g_res_descs.clear();
     g_heap_slots.clear();
@@ -849,10 +1009,11 @@ void on_destroy_device(reshade::api::device *dev)
 
 void on_destroy_resource(reshade::api::device *dev, reshade::api::resource res)
 {
-    if (res.handle == 0 || !g_capture_done.load(std::memory_order_relaxed))
+    if (res.handle == 0)
         return;
-    if (res.handle == g_targets.cloud_maps[0].handle || res.handle == g_targets.cloud_maps[1].handle ||
-        res.handle == g_targets.rain_maps[0].handle || res.handle == g_targets.rain_maps[1].handle)
+    if (g_capture_done.load(std::memory_order_relaxed) &&
+        (res.handle == g_targets.cloud_maps[0].handle || res.handle == g_targets.cloud_maps[1].handle ||
+         res.handle == g_targets.rain_maps[0].handle || res.handle == g_targets.rain_maps[1].handle))
     {
         g_capture_done.store(false, std::memory_order_relaxed);
         g_hook_active.store(false, std::memory_order_relaxed);
@@ -867,7 +1028,12 @@ void on_destroy_resource(reshade::api::device *dev, reshade::api::resource res)
                 if (b.handle != 0)
                     dev->destroy_resource(b);
         }
-        g_targets = {};
+        g_targets.cloud_maps = {{ {0}, {0} }};
+        g_targets.rain_maps = {{ {0}, {0} }};
+        g_targets.backup_cloud = {{ {0}, {0} }};
+        g_targets.backup_rain = {{ {0}, {0} }};
+        g_targets.cloud_fmt = reshade::api::format::unknown;
+        g_targets.rain_fmt = reshade::api::format::unknown;
         g_uploaded_seq = 0;
         g_uploaded_lat = NAN;
         g_uploaded_lon = NAN;
@@ -885,18 +1051,58 @@ void on_destroy_resource(reshade::api::device *dev, reshade::api::resource res)
         g_logged_wait_provider = false;
         log_msg("intent [rearm]: weather-map resource destroyed, re-arming capture");
     }
+    if (g_snow_capture_done.load(std::memory_order_relaxed) &&
+        (res.handle == g_targets.snow_maps[0].handle || res.handle == g_targets.snow_maps[1].handle))
+    {
+        g_snow_capture_done.store(false, std::memory_order_relaxed);
+        update_tracking_cb();
+        const std::lock_guard lock(g_gpu_mutex);
+        if (dev == g_upload_dev)
+        {
+            for (auto &b : g_targets.backup_snow)
+                if (b.handle != 0)
+                    dev->destroy_resource(b);
+        }
+        g_targets.snow_maps = {{ {0}, {0} }};
+        g_targets.backup_snow = {{ {0}, {0} }};
+        g_targets.snow_fmt = reshade::api::format::unknown;
+        g_targets.snow_w = 0;
+        g_targets.snow_h = 0;
+        g_snow_uploaded_seq = 0;
+        g_snow_uploaded_lat = NAN;
+        g_snow_uploaded_lon = NAN;
+        g_snow_uploaded_cb = {};
+        g_snow_backup_initialized = false;
+        g_snow_injected_active = false;
+        g_snow_gpu_upload_pending = false;
+        g_snow_last_cb_read_ms = 0;
+        g_snow_last_read_cb1 = {};
+        g_snow_last_read_cb2 = {};
+        g_snow_last_read_cb = {};
+        g_snow_logged_cb = false;
+        g_snow_logged_target = false;
+        g_redirect_snow_backups.store(false, std::memory_order_relaxed);
+        log_msg("intent [rearm-snow]: snow-map resource destroyed, re-arming capture");
+    }
 }
 
 reshade::api::resource find_backup_for_target(uint64_t handle)
 {
     if (handle == 0)
         return {0};
+    const bool redir_clouds = g_redirect_backups.load(std::memory_order_relaxed);
+    const bool redir_snow = g_redirect_snow_backups.load(std::memory_order_relaxed);
     for (size_t i = 0; i < 2; ++i)
     {
-        if (g_targets.cloud_maps[i].handle == handle)
-            return g_targets.backup_cloud[i];
-        if (g_targets.rain_maps[i].handle == handle)
-            return g_targets.backup_rain[i];
+        if (redir_clouds)
+        {
+            if (g_targets.cloud_maps[i].handle == handle)
+                return g_targets.backup_cloud[i];
+            if (g_targets.rain_maps[i].handle == handle)
+                return g_targets.backup_rain[i];
+        }
+        if (redir_snow && g_targets.snow_maps[i].handle == handle)
+            return g_targets.backup_snow[i];
     }
     return {0};
 }
@@ -916,7 +1122,8 @@ bool on_copy_buffer_to_texture(reshade::api::command_list *cmd, reshade::api::re
                                uint32_t row_length, uint32_t slice_height, reshade::api::resource dest,
                                uint32_t dest_subresource, const reshade::api::subresource_box *dest_box)
 {
-    if (tl_in_own_copy || !g_redirect_backups.load(std::memory_order_relaxed))
+    if (tl_in_own_copy || (!g_redirect_backups.load(std::memory_order_relaxed) &&
+                           !g_redirect_snow_backups.load(std::memory_order_relaxed)))
         return false;
     const reshade::api::resource backup = find_backup_for_target(dest.handle);
     if (backup.handle == 0)
@@ -933,7 +1140,8 @@ bool on_copy_texture_region(reshade::api::command_list *cmd, reshade::api::resou
                             uint32_t dest_subresource, const reshade::api::subresource_box *dest_box,
                             reshade::api::filter_mode filter)
 {
-    if (tl_in_own_copy || !g_redirect_backups.load(std::memory_order_relaxed))
+    if (tl_in_own_copy || (!g_redirect_backups.load(std::memory_order_relaxed) &&
+                           !g_redirect_snow_backups.load(std::memory_order_relaxed)))
         return false;
     const reshade::api::resource backup_dst = find_backup_for_target(dest.handle);
     if (backup_dst.handle == 0)
@@ -953,7 +1161,8 @@ bool on_copy_texture_region(reshade::api::command_list *cmd, reshade::api::resou
 
 bool on_copy_resource(reshade::api::command_list *cmd, reshade::api::resource source, reshade::api::resource dest)
 {
-    if (tl_in_own_copy || !g_redirect_backups.load(std::memory_order_relaxed))
+    if (tl_in_own_copy || (!g_redirect_backups.load(std::memory_order_relaxed) &&
+                           !g_redirect_snow_backups.load(std::memory_order_relaxed)))
         return false;
     const reshade::api::resource backup_dst = find_backup_for_target(dest.handle);
     if (backup_dst.handle == 0)
@@ -974,16 +1183,24 @@ bool on_copy_resource(reshade::api::command_list *cmd, reshade::api::resource so
 bool is_weather_candidate_desc(const reshade::api::resource_desc &desc)
 {
     if (desc.type == reshade::api::resource_type::texture_3d)
-        return desc.texture.width == 256 && desc.texture.height == 256 && desc.texture.depth_or_layers == 32;
+        return !g_capture_done.load(std::memory_order_relaxed) &&
+               desc.texture.width == 256 && desc.texture.height == 256 && desc.texture.depth_or_layers == 32;
     if (desc.type == reshade::api::resource_type::texture_2d)
-        return desc.texture.width == 256 && desc.texture.height == 256;
+    {
+        if (!g_capture_done.load(std::memory_order_relaxed) &&
+            desc.texture.width == 256 && desc.texture.height == 256)
+            return true;
+        return desc.texture.depth_or_layers == 1 && desc.texture.levels == 1 &&
+               desc.texture.width >= 128 && desc.texture.width <= 1024 &&
+               desc.texture.width == desc.texture.height && is_supported_snow_fmt(desc.texture.format);
+    }
     return false;
 }
 
 void on_init_resource_view(reshade::api::device *dev, reshade::api::resource res, reshade::api::resource_usage,
                            const reshade::api::resource_view_desc &, reshade::api::resource_view view)
 {
-    if (g_capture_done.load(std::memory_order_relaxed) || res.handle == 0 || view.handle == 0)
+    if (!pre_capture_pending() || res.handle == 0 || view.handle == 0)
         return;
     const auto desc = dev->get_resource_desc(res);
     if (!is_weather_candidate_desc(desc))
@@ -995,7 +1212,7 @@ void on_init_resource_view(reshade::api::device *dev, reshade::api::resource res
 
 void on_destroy_resource_view(reshade::api::device *, reshade::api::resource_view view)
 {
-    if (g_capture_done.load(std::memory_order_relaxed))
+    if (!pre_capture_pending())
         return;
     const std::lock_guard lock(g_gpu_mutex);
     g_view_to_res.erase(view.handle);
@@ -1028,7 +1245,7 @@ void write_descriptor_entry(reshade::api::descriptor_type type, const void *raw_
 
 bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, const reshade::api::descriptor_table_update *updates)
 {
-    const bool captured = g_capture_done.load(std::memory_order_relaxed);
+    const bool captured = !pre_capture_pending();
     if (captured)
     {
         if (!g_tracking_cb.load(std::memory_order_relaxed))
@@ -1036,6 +1253,8 @@ bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, cons
 
         const uint64_t s1 = g_cb1_expected_size.load(std::memory_order_relaxed);
         const uint64_t s2 = g_cb2_expected_size.load(std::memory_order_relaxed);
+        const uint64_t s3 = g_snow_cb1_expected_size.load(std::memory_order_relaxed);
+        const uint64_t s4 = g_snow_cb2_expected_size.load(std::memory_order_relaxed);
         struct QueuedCbUpdate
         {
             uint64_t heap;
@@ -1054,7 +1273,7 @@ bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, cons
             bool any_match = false;
             for (uint32_t k = 0; k < u.count; ++k)
             {
-                if (br[k].buffer.handle != 0 && matches_target_cb_size(br[k].size, s1, s2))
+                if (br[k].buffer.handle != 0 && matches_target_cb_size(br[k].size, s1, s2, s3, s4))
                 {
                     any_match = true;
                     break;
@@ -1071,7 +1290,7 @@ bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, cons
 
             for (uint32_t k = 0; k < u.count; ++k)
             {
-                if (br[k].buffer.handle != 0 && matches_target_cb_size(br[k].size, s1, s2))
+                if (br[k].buffer.handle != 0 && matches_target_cb_size(br[k].size, s1, s2, s3, s4))
                     tl_updates.push_back({ heap.handle, base_off + k, { br[k].buffer.handle, br[k].offset, br[k].size } });
             }
         }
@@ -1135,7 +1354,7 @@ bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, cons
 
 bool on_copy_descriptor_tables(reshade::api::device *dev, uint32_t count, const reshade::api::descriptor_table_copy *copies)
 {
-    const bool captured = g_capture_done.load(std::memory_order_relaxed);
+    const bool captured = !pre_capture_pending();
     if (captured)
     {
         if (!g_tracking_cb.load(std::memory_order_relaxed) || g_cb_heap_count.load(std::memory_order_relaxed) == 0)
@@ -1325,11 +1544,12 @@ bool on_copy_descriptor_tables(reshade::api::device *dev, uint32_t count, const 
 void on_bind_pipeline(reshade::api::command_list *cmd, reshade::api::pipeline_stage stages, reshade::api::pipeline pso)
 {
     if ((stages & reshade::api::pipeline_stage::compute_shader) != reshade::api::pipeline_stage::compute_shader ||
-        !g_has_cloud_pso.load(std::memory_order_relaxed))
+        (!g_has_cloud_pso.load(std::memory_order_relaxed) && !g_has_snow_pso.load(std::memory_order_relaxed)))
         return;
     if (!g_session_active.load(std::memory_order_relaxed))
     {
         tl_cloud_cmd = 0;
+        tl_snow_cmd = 0;
         return;
     }
     const uint64_t native = cmd->get_native();
@@ -1337,6 +1557,15 @@ void on_bind_pipeline(reshade::api::command_list *cmd, reshade::api::pipeline_st
     {
         tl_cloud_cmd = native;
         g_active_cloud_cmd.store(native, std::memory_order_relaxed);
+        if (tl_snow_cmd == native)
+            tl_snow_cmd = 0;
+    }
+    else if (is_snow_pso(pso.handle))
+    {
+        tl_snow_cmd = native;
+        g_active_snow_cmd.store(native, std::memory_order_relaxed);
+        if (tl_cloud_cmd == native)
+            tl_cloud_cmd = 0;
     }
     else
     {
@@ -1344,6 +1573,10 @@ void on_bind_pipeline(reshade::api::command_list *cmd, reshade::api::pipeline_st
             tl_cloud_cmd = 0;
         if (g_active_cloud_cmd.load(std::memory_order_relaxed) == native)
             g_active_cloud_cmd.store(0, std::memory_order_relaxed);
+        if (tl_snow_cmd == native)
+            tl_snow_cmd = 0;
+        if (g_active_snow_cmd.load(std::memory_order_relaxed) == native)
+            g_active_snow_cmd.store(0, std::memory_order_relaxed);
     }
 }
 
@@ -1353,7 +1586,7 @@ void on_bind_descriptor_tables(reshade::api::command_list *cmd, reshade::api::sh
 {
     if ((stages & reshade::api::shader_stage::compute) != reshade::api::shader_stage::compute)
         return;
-    if (!g_capture_done.load(std::memory_order_relaxed))
+    if (pre_capture_pending())
     {
         if (!g_session_active.load(std::memory_order_relaxed))
             return;
@@ -1374,14 +1607,20 @@ void on_bind_descriptor_tables(reshade::api::command_list *cmd, reshade::api::sh
     if (!g_tracking_cb.load(std::memory_order_relaxed))
         return;
 
-    const uint32_t cb_param = g_cb_table_param;
+    const uint32_t cb_param = (g_cb_table_param != UINT32_MAX) ? g_cb_table_param : g_snow_cb_param;
+    const uint32_t cb_param2 = g_snow_cb_param;
+    uint32_t matched_idx = UINT32_MAX;
     if (cb_param >= first && cb_param < first + count)
+        matched_idx = cb_param - first;
+    else if (cb_param2 != UINT32_MAX && cb_param2 != cb_param && cb_param2 >= first && cb_param2 < first + count)
+        matched_idx = cb_param2 - first;
+
+    if (matched_idx != UINT32_MAX)
     {
-        const uint32_t idx = cb_param - first;
         reshade::api::descriptor_heap heap = {0};
         uint32_t off = 0;
-        if (tables[idx].handle != 0)
-            cmd->get_device()->get_descriptor_heap_offset(tables[idx], 0, 0, &heap, &off);
+        if (tables[matched_idx].handle != 0)
+            cmd->get_device()->get_descriptor_heap_offset(tables[matched_idx], 0, 0, &heap, &off);
         const uint64_t cmd_native = cmd->get_native();
         for (auto &e : tl_cmd_cb)
         {
@@ -1628,10 +1867,33 @@ inline void pack_texel(reshade::api::format fmt, float val_r, uint8_t *dst)
     {
         dst[0] = static_cast<uint8_t>(std::clamp(val_r * 255.0f + 0.5f, 0.0f, 255.0f));
     }
+    else if (fmt == reshade::api::format::r16_unorm)
+    {
+        const uint16_t u = static_cast<uint16_t>(std::clamp(val_r * 65535.0f + 0.5f, 0.0f, 65535.0f));
+        std::memcpy(dst, &u, 2);
+    }
     else if (fmt == reshade::api::format::r16_float)
     {
         const uint16_t h = float_to_f16(val_r);
         std::memcpy(dst, &h, 2);
+    }
+    else if (fmt == reshade::api::format::r8g8_unorm)
+    {
+        const uint8_t b = static_cast<uint8_t>(std::clamp(val_r * 255.0f + 0.5f, 0.0f, 255.0f));
+        dst[0] = b;
+        dst[1] = b;
+    }
+    else if (fmt == reshade::api::format::r16g16_unorm)
+    {
+        const uint16_t u = static_cast<uint16_t>(std::clamp(val_r * 65535.0f + 0.5f, 0.0f, 65535.0f));
+        const uint16_t pair[2] = { u, u };
+        std::memcpy(dst, pair, 4);
+    }
+    else if (fmt == reshade::api::format::r16g16_float)
+    {
+        const uint16_t h = float_to_f16(val_r);
+        const uint16_t pair[2] = { h, h };
+        std::memcpy(dst, pair, 4);
     }
     else if (fmt == reshade::api::format::r8g8b8a8_unorm || fmt == reshade::api::format::b8g8r8a8_unorm)
     {
@@ -1656,10 +1918,12 @@ size_t format_bpp(reshade::api::format fmt)
 {
     if (fmt == reshade::api::format::r8_unorm)
         return 1;
-    if (fmt == reshade::api::format::r16_float)
+    if (fmt == reshade::api::format::r16_unorm || fmt == reshade::api::format::r16_float ||
+        fmt == reshade::api::format::r8g8_unorm)
         return 2;
     if (fmt == reshade::api::format::r8g8b8a8_unorm || fmt == reshade::api::format::b8g8r8a8_unorm ||
-        fmt == reshade::api::format::r32_float)
+        fmt == reshade::api::format::r32_float || fmt == reshade::api::format::r16g16_unorm ||
+        fmt == reshade::api::format::r16g16_float)
         return 4;
     if (fmt == reshade::api::format::r32g32b32a32_float)
         return 16;
@@ -1847,6 +2111,147 @@ bool generate_weather_staging(const cswx::WeatherSettings &s, const CbTransform 
     return true;
 }
 
+inline float h_to_snow_cover(float snow_m)
+{
+    if (!(snow_m > 0.05f))
+        return 0.0f;
+    return std::clamp((snow_m - 0.05f) / 0.45f, 0.0f, 1.0f);
+}
+
+bool generate_snow_staging(const cswx::WeatherSettings &s, const CbTransform &cb, uint32_t tex_w, uint32_t tex_h,
+                           reshade::api::format snow_fmt, double &out_lat, double &out_lon,
+                           std::vector<uint8_t> &grid_table, std::vector<uint8_t> &snow_out, uint32_t &out_row_len,
+                           uint32_t &out_nz, float &out_max_val)
+{
+    out_nz = 0;
+    out_max_val = 0.0f;
+    out_row_len = 0;
+    const size_t s_bpp = format_bpp(snow_fmt);
+    if (s_bpp == 0 || tex_w == 0 || tex_h == 0 || s.provider != cswx::Provider::DwdIcon || !s.inject_snow)
+        return false;
+    if (!decode_cb_center(cb, out_lat, out_lon))
+        return false;
+    if (!dwd_icon::fill_grid_table(out_lat, out_lon, grid_table.data()))
+        return false;
+
+    uint32_t hdr[4] = {};
+    float p0[4] = {}, p1[4] = {};
+    std::memcpy(hdr, grid_table.data() + 0, 16);
+    std::memcpy(p0, grid_table.data() + 16, 16);
+    std::memcpy(p1, grid_table.data() + 32, 16);
+    const int gn = static_cast<int>(hdr[1]);
+    if (hdr[0] != cswx::kGridMagic || gn < 2 || gn > cswx::kMaxGridN || hdr[3] == 0)
+        return false;
+
+    const float clon = p0[0], clat = p0[1], half_g = p0[2], inv_step = p0[3], n_lon = p1[2];
+    const float *cells = reinterpret_cast<const float *>(grid_table.data() + 64);
+
+    const uint32_t row_pitch = static_cast<uint32_t>(((tex_w * s_bpp + 255u) / 256u) * 256u);
+    out_row_len = static_cast<uint32_t>(row_pitch / s_bpp);
+    snow_out.assign(static_cast<size_t>(row_pitch) * tex_h, 0);
+
+    const double Y = -static_cast<double>(cb.g117[1]);
+    const double u_cam = static_cast<double>(cb.p0[1]) * Y + static_cast<double>(cb.p0[3]);
+    const double v_cam = static_cast<double>(cb.p2[1]) * Y + static_cast<double>(cb.p2[3]);
+    const bool toroidal = (u_cam < -0.25 || u_cam > 1.25 || v_cam < -0.25 || v_cam > 1.25);
+    const double u_ref = toroidal ? (u_cam - std::floor(u_cam)) : u_cam;
+    const double v_ref = toroidal ? (v_cam - std::floor(v_cam)) : v_cam;
+
+    const double det = static_cast<double>(cb.p0[0]) * cb.p2[2] - static_cast<double>(cb.p0[2]) * cb.p2[0];
+    const double norm_prod =
+        std::hypot(static_cast<double>(cb.p0[0]), static_cast<double>(cb.p0[2])) *
+        std::hypot(static_cast<double>(cb.p2[0]), static_cast<double>(cb.p2[2]));
+    const bool have_2x2 = (norm_prod > 1e-20) && (std::abs(det) > 1e-4 * norm_prod);
+    const double cos_lat = std::max(0.2, std::cos(out_lat / kRadToDeg));
+
+    for (uint32_t y = 0; y < tex_h; ++y)
+    {
+        const double vf = (static_cast<double>(y) + 0.5) / static_cast<double>(tex_h);
+        double dv = vf - v_ref;
+        if (toroidal)
+        {
+            if (dv > 0.5)
+                dv -= 1.0;
+            if (dv < -0.5)
+                dv += 1.0;
+        }
+        uint8_t *row_dst = snow_out.data() + static_cast<size_t>(y) * row_pitch;
+
+        for (uint32_t x = 0; x < tex_w; ++x)
+        {
+            const double uf = (static_cast<double>(x) + 0.5) / static_cast<double>(tex_w);
+            double du = uf - u_ref;
+            if (toroidal)
+            {
+                if (du > 0.5)
+                    du -= 1.0;
+                if (du < -0.5)
+                    du += 1.0;
+            }
+
+            double pt_lat = out_lat;
+            double pt_lon = out_lon;
+            if (have_2x2)
+            {
+                const double wx = (du * cb.p2[2] - dv * cb.p0[2]) / det;
+                const double wz = (cb.p0[0] * dv - cb.p2[0] * du) / det;
+                const double px = static_cast<double>(cb.g110[0]) * wx + static_cast<double>(cb.g110[1]) * Y +
+                                  static_cast<double>(cb.g110[2]) * wz + cb.g110[3];
+                const double py = static_cast<double>(cb.g111[0]) * wx + static_cast<double>(cb.g111[1]) * Y +
+                                  static_cast<double>(cb.g111[2]) * wz + cb.g111[3];
+                const double pz = static_cast<double>(cb.g112[0]) * wx + static_cast<double>(cb.g112[1]) * Y +
+                                  static_cast<double>(cb.g112[2]) * wz + cb.g112[3];
+                const double n = std::sqrt(px * px + py * py + pz * pz);
+                if (n > 0.1)
+                {
+                    pt_lat = std::asin(std::clamp(pz / n, -1.0, 1.0)) * kRadToDeg;
+                    pt_lon = std::atan2(py, px) * kRadToDeg;
+                }
+            }
+            else
+            {
+                const double span_deg = 9.0;
+                pt_lat = out_lat + dv * span_deg;
+                pt_lon = out_lon + (du * span_deg) / cos_lat;
+            }
+
+            const float wgx0 = static_cast<float>(pt_lon) * inv_step;
+            const float wgy = static_cast<float>(pt_lat) * inv_step;
+            float dx = wgx0 - clon;
+            if (dx > 0.5f * n_lon)
+                dx -= n_lon;
+            if (dx < -0.5f * n_lon)
+                dx += n_lon;
+            const float dy = wgy - clat;
+            const float gx = std::clamp(half_g + dx, 0.0f, static_cast<float>(gn - 1));
+            const float gy = std::clamp(half_g + dy, 0.0f, static_cast<float>(gn - 1));
+
+            const int ix0 = std::min(static_cast<int>(gx), gn - 1);
+            const int iy0 = std::min(static_cast<int>(gy), gn - 1);
+            const int ix1 = std::min(ix0 + 1, gn - 1);
+            const int iy1 = std::min(iy0 + 1, gn - 1);
+            const float fx = gx - static_cast<float>(ix0);
+            const float fy = gy - static_cast<float>(iy0);
+            const float s00 = cells[(iy0 * gn + ix0) * cswx::kGridCellFloats + cswx::kWeatherSlices + 1];
+            const float s10 = cells[(iy0 * gn + ix1) * cswx::kGridCellFloats + cswx::kWeatherSlices + 1];
+            const float s01 = cells[(iy1 * gn + ix0) * cswx::kGridCellFloats + cswx::kWeatherSlices + 1];
+            const float s11 = cells[(iy1 * gn + ix1) * cswx::kGridCellFloats + cswx::kWeatherSlices + 1];
+            const float s0 = s00 + fx * (s10 - s00);
+            const float s1 = s01 + fx * (s11 - s01);
+            const float snow_m = s0 + fy * (s1 - s0);
+            const float cover = h_to_snow_cover(snow_m);
+            if (cover > 0.0f)
+            {
+                ++out_nz;
+                if (cover > out_max_val)
+                    out_max_val = cover;
+            }
+            pack_texel(snow_fmt, cover, row_dst + x * s_bpp);
+        }
+    }
+    return true;
+}
+
 void build_worker()
 {
     log_msg("weather builder worker started");
@@ -1860,6 +2265,14 @@ void build_worker()
     CbTransform built_cb{};
     ULONGLONG last_build_ms = 0;
 
+    std::vector<uint8_t> snow_grid_table(cswx::kMaxGridTableBytes);
+    std::vector<uint8_t> local_snow;
+    uint64_t snow_built_settings_ver = 0;
+    double snow_built_lat = NAN;
+    double snow_built_lon = NAN;
+    CbTransform snow_built_cb{};
+    ULONGLONG snow_last_build_ms = 0;
+
     while (!g_stop_threads.load(std::memory_order_relaxed))
     {
         {
@@ -1869,7 +2282,7 @@ void build_worker()
         }
         if (g_stop_threads.load(std::memory_order_relaxed))
             break;
-        if (!g_capture_done.load(std::memory_order_acquire) || !g_session_active.load(std::memory_order_acquire))
+        if (!g_session_active.load(std::memory_order_acquire))
             continue;
 
         cswx::WeatherSettings s;
@@ -1878,6 +2291,73 @@ void build_worker()
             s = g_settings;
         }
         if (!s.dynamic_clouds)
+            continue;
+
+        const ULONGLONG now_ms = GetTickCount64();
+        const uint64_t s_ver = g_settings_ver.load(std::memory_order_relaxed);
+
+        // 1. Async snow staging build (when DWD ICON + snow injection + ch_snowIceBlend captured)
+        if (g_snow_capture_done.load(std::memory_order_acquire) && s.provider == cswx::Provider::DwdIcon &&
+            s.inject_snow)
+        {
+            CbTransform scb{};
+            uint64_t scb_seq = 0;
+            {
+                const std::lock_guard lock(g_snow_transform_mutex);
+                scb = g_snow_cb_snap;
+                scb_seq = g_snow_cb_snap_seq.load(std::memory_order_acquire);
+            }
+            double slat = NAN, slon = NAN;
+            if (decode_cb_center(scb, slat, slon))
+            {
+                const char *s_div =
+                    detect_transform_divergence(scb, snow_built_cb, slat, slon, snow_built_lat, snow_built_lon);
+                bool suv_moved = false;
+                if (s_div == nullptr && snow_built_cb.valid)
+                {
+                    double cu = 0.0, cv = 0.0, bu = 0.0, bv = 0.0;
+                    compute_uv_cam(scb, cu, cv);
+                    compute_uv_cam(snow_built_cb, bu, bv);
+                    suv_moved = (wrap_unit_delta(cu, bu) >= 0.002 || wrap_unit_delta(cv, bv) >= 0.002);
+                }
+                const bool s_moved =
+                    (s_div == nullptr) &&
+                    (suv_moved || std::abs(slat - snow_built_lat) > 0.015 || std::abs(slon - snow_built_lon) > 0.015);
+                const bool s_first = (g_snow_staging_ready_seq.load(std::memory_order_relaxed) == 0);
+                const bool s_set = (s_ver != snow_built_settings_ver);
+                const bool s_per = ((now_ms - snow_last_build_ms) >= 15000ULL);
+                if (s_first || s_set || s_div || s_moved || s_per)
+                {
+                    const uint32_t sw = g_targets.snow_w;
+                    const uint32_t sh = g_targets.snow_h;
+                    const auto sfmt = g_targets.snow_fmt;
+                    uint32_t row_len = 0, nz = 0;
+                    float max_val = 0.0f;
+                    if (generate_snow_staging(s, scb, sw, sh, sfmt, slat, slon, snow_grid_table, local_snow, row_len,
+                                              nz, max_val))
+                    {
+                        const std::lock_guard lock(g_snow_staging_mutex);
+                        g_snow_staging.swap(local_snow);
+                        g_snow_staging_fmt = sfmt;
+                        g_snow_staging_w = sw;
+                        g_snow_staging_h = sh;
+                        g_snow_staging_row_len = row_len;
+                        g_snow_staging_lat = slat;
+                        g_snow_staging_lon = slon;
+                        g_snow_staging_cb = scb;
+                        g_snow_staging_cb_seq = scb_seq;
+                        g_snow_staging_ready_seq.fetch_add(1, std::memory_order_release);
+                        snow_built_settings_ver = s_ver;
+                        snow_built_lat = slat;
+                        snow_built_lon = slon;
+                        snow_built_cb = scb;
+                        snow_last_build_ms = now_ms;
+                    }
+                }
+            }
+        }
+
+        if (!g_capture_done.load(std::memory_order_acquire))
             continue;
 
         CbTransform cb;
@@ -1890,9 +2370,6 @@ void build_worker()
         double grid_lat = NAN, grid_lon = NAN;
         if (!decode_cb_center(cb, grid_lat, grid_lon))
             continue;
-
-        const ULONGLONG now_ms = GetTickCount64();
-        const uint64_t s_ver = g_settings_ver.load(std::memory_order_relaxed);
         const char *div_reason = detect_transform_divergence(cb, built_cb, grid_lat, grid_lon, built_lat, built_lon);
         bool uv_moved = false;
         if (div_reason == nullptr && built_cb.valid)
@@ -2003,6 +2480,56 @@ void ensure_backup_textures(reshade::api::device *dev)
         clone_tex(g_targets.cloud_maps[i], g_targets.backup_cloud[i]);
         clone_tex(g_targets.rain_maps[i], g_targets.backup_rain[i]);
     }
+}
+
+void ensure_snow_backup_textures(reshade::api::device *dev)
+{
+    auto clone_tex = [&](reshade::api::resource src, reshade::api::resource &dst) {
+        if (src.handle == 0 || dst.handle != 0)
+            return;
+        reshade::api::resource_desc bd = dev->get_resource_desc(src);
+        bd.heap = reshade::api::memory_heap::default_;
+        bd.usage = reshade::api::resource_usage::copy_dest | reshade::api::resource_usage::copy_source;
+        bd.flags = reshade::api::resource_flags::none;
+        dev->create_resource(bd, nullptr, reshade::api::resource_usage::copy_dest, &dst);
+    };
+    for (size_t i = 0; i < 2; ++i)
+        clone_tex(g_targets.snow_maps[i], g_targets.backup_snow[i]);
+}
+
+void snapshot_snow_to_backup(reshade::api::command_list *cmd)
+{
+    tl_in_own_copy = true;
+    for (size_t i = 0; i < 2; ++i)
+    {
+        const auto src = g_targets.snow_maps[i];
+        const auto dst = g_targets.backup_snow[i];
+        if (src.handle == 0 || dst.handle == 0)
+            continue;
+        cmd->barrier(src, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::copy_source);
+        cmd->copy_texture_region(src, 0, nullptr, dst, 0, nullptr);
+        cmd->barrier(src, reshade::api::resource_usage::copy_source, reshade::api::resource_usage::shader_resource);
+    }
+    tl_in_own_copy = false;
+    g_snow_backup_initialized = true;
+}
+
+void restore_snow_from_backup(reshade::api::command_list *cmd)
+{
+    tl_in_own_copy = true;
+    for (size_t i = 0; i < 2; ++i)
+    {
+        const auto src = g_targets.backup_snow[i];
+        const auto dst = g_targets.snow_maps[i];
+        if (src.handle == 0 || dst.handle == 0)
+            continue;
+        cmd->barrier(src, reshade::api::resource_usage::copy_dest, reshade::api::resource_usage::copy_source);
+        cmd->barrier(dst, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::copy_dest);
+        cmd->copy_texture_region(src, 0, nullptr, dst, 0, nullptr);
+        cmd->barrier(dst, reshade::api::resource_usage::copy_dest, reshade::api::resource_usage::shader_resource);
+        cmd->barrier(src, reshade::api::resource_usage::copy_source, reshade::api::resource_usage::copy_dest);
+    }
+    tl_in_own_copy = false;
 }
 
 void snapshot_targets_to_backup(reshade::api::command_list *cmd)
@@ -2132,11 +2659,401 @@ void resolve_live_cbs(uint64_t cmd_native, uint32_t slot1, const CbBinding &fb1,
     }
 }
 
+bool handle_snow_dispatch(reshade::api::command_list *cmd, uint64_t cmd_native, uint32_t gx, uint32_t gy, uint32_t gz)
+{
+    const bool session_on = g_session_active.load(std::memory_order_acquire);
+    if (!g_snow_capture_done.load(std::memory_order_acquire))
+    {
+        if (!session_on)
+            return false;
+        const std::lock_guard lock(g_gpu_mutex);
+        if (g_upload_dev != cmd->get_device())
+            return false;
+        auto it = tl_cmd_states.find(cmd_native);
+        if (it == tl_cmd_states.end())
+        {
+            log_msg("ch_snowIceBlend dispatch (%ux%ux%u): no cmd descriptor state yet", gx, gy, gz);
+            return false;
+        }
+
+        std::array<reshade::api::resource, 8> srv_slot_res{};
+        std::vector<reshade::api::resource> tex2d_snow;
+        uint32_t cb_param = UINT32_MAX, cb1_slot = UINT32_MAX, cb2_slot = UINT32_MAX;
+        CbBinding cb1_found{}, cb2_found{};
+
+        for (const auto &[param, slot] : it->second.tables)
+        {
+            const auto hit = g_heap_slots.find(slot.heap);
+            if (hit != g_heap_slots.end())
+            {
+                for (uint32_t k = 0; k < 32; ++k)
+                {
+                    const auto eit = hit->second.find(slot.offset + k);
+                    if (eit == hit->second.end() || eit->second.view_or_buf == 0)
+                        continue;
+                    if (eit->second.type == reshade::api::descriptor_type::unordered_access_view)
+                        continue;
+                    const auto vit = g_view_to_res.find(eit->second.view_or_buf);
+                    if (vit == g_view_to_res.end())
+                        continue;
+                    const auto rit = g_res_descs.find(vit->second);
+                    if (rit == g_res_descs.end())
+                        continue;
+                    const auto &d = rit->second;
+                    const reshade::api::resource r = { vit->second };
+                    if (d.type == reshade::api::resource_type::texture_2d && d.texture.levels == 1 &&
+                        d.texture.width == d.texture.height && is_supported_snow_fmt(d.texture.format))
+                    {
+                        log_msg("ch_snowIceBlend SRV param=%u idx=%u res=0x%llx (%ux%u fmt=%u)", param, k,
+                                static_cast<unsigned long long>(r.handle), d.texture.width, d.texture.height,
+                                static_cast<unsigned>(d.texture.format));
+                        if (param == 1 && k < 8)
+                            srv_slot_res[k] = r;
+                        if (std::find(tex2d_snow.begin(), tex2d_snow.end(), r) == tex2d_snow.end())
+                            tex2d_snow.push_back(r);
+                    }
+                }
+            }
+            if (param == 2)
+            {
+                const std::lock_guard cblock(g_cb_mutex);
+                const auto cbhit = g_cb_heap_slots.find(slot.heap);
+                if (cbhit != g_cb_heap_slots.end())
+                {
+                    for (uint32_t k = 0; k < 16; ++k)
+                    {
+                        CbBinding b{};
+                        if (!cbhit->second.get(slot.offset + k, b))
+                            continue;
+                        log_msg("ch_snowIceBlend CB slot param=%u idx=%u buf=0x%llx off=%llu size=%llu", param, k,
+                                static_cast<unsigned long long>(b.buf), static_cast<unsigned long long>(b.offset),
+                                static_cast<unsigned long long>(b.size));
+                        if (k == 1 && (b.size >= 4608 || b.size == UINT64_MAX))
+                        {
+                            cb_param = param;
+                            cb1_slot = k;
+                            cb1_found = b;
+                        }
+                        else if (k == 2 && (b.size >= 128 || b.size == UINT64_MAX))
+                        {
+                            cb_param = param;
+                            cb2_slot = k;
+                            cb2_found = b;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (srv_slot_res[0].handle && srv_slot_res[1].handle)
+        {
+            g_targets.snow_maps[0] = srv_slot_res[0];
+            g_targets.snow_maps[1] = srv_slot_res[1];
+        }
+        else if (tex2d_snow.size() >= 2)
+        {
+            g_targets.snow_maps[0] = tex2d_snow[0];
+            g_targets.snow_maps[1] = tex2d_snow[1];
+        }
+        else
+        {
+            log_msg("ch_snowIceBlend dispatch (%ux%ux%u): tex2d_snow=%zu (<2), waiting", gx, gy, gz,
+                    tex2d_snow.size());
+            return false;
+        }
+
+        const auto &sd0 = g_res_descs[g_targets.snow_maps[0].handle];
+        g_targets.snow_fmt = sd0.texture.format;
+        g_targets.snow_w = sd0.texture.width;
+        g_targets.snow_h = sd0.texture.height;
+
+        const size_t sbpp = format_bpp(g_targets.snow_fmt);
+        const uint64_t row_pitch = ((static_cast<uint64_t>(g_targets.snow_w) * sbpp + 255ull) / 256ull) * 256ull;
+        const uint64_t need_bytes = std::max<uint64_t>(row_pitch * g_targets.snow_h, 4096ull);
+        if (g_snow_upload_buf.handle == 0 || g_snow_upload_buf_bytes < need_bytes)
+        {
+            if (g_snow_upload_buf.handle != 0)
+                cmd->get_device()->destroy_resource(g_snow_upload_buf);
+            reshade::api::resource_desc desc(need_bytes, reshade::api::memory_heap::upload,
+                                             reshade::api::resource_usage::copy_source);
+            if (!cmd->get_device()->create_resource(desc, nullptr, reshade::api::resource_usage::cpu_access,
+                                                    &g_snow_upload_buf))
+            {
+                log_msg("WARNING: failed to create snow GPU upload buffer");
+                return false;
+            }
+            g_snow_upload_buf_bytes = need_bytes;
+        }
+
+        {
+            const std::lock_guard cblock(g_cb_mutex);
+            g_snow_cb_param = cb_param;
+            g_snow_cb1_slot = cb1_slot;
+            g_snow_cb2_slot = cb2_slot;
+            g_snow_cb1_expected_size.store((cb1_found.size != 0 && cb1_found.size != UINT64_MAX) ? cb1_found.size : 0,
+                                           std::memory_order_relaxed);
+            g_snow_cb2_expected_size.store((cb2_found.size != 0 && cb2_found.size != UINT64_MAX) ? cb2_found.size : 0,
+                                           std::memory_order_relaxed);
+            g_snow_last_cb1 = cb1_found;
+            g_snow_last_cb2 = cb2_found;
+            if (cb_param != UINT32_MAX)
+            {
+                const auto tit = it->second.tables.find(cb_param);
+                if (tit != it->second.tables.end())
+                    g_cmd_cb_table[cmd_native] = tit->second;
+            }
+            reshade::api::device *dev = cmd->get_device();
+            if (cb1_found.buf)
+                g_snow_cb1_needs_barrier =
+                    (dev->get_resource_desc({ cb1_found.buf }).heap == reshade::api::memory_heap::default_);
+            if (cb2_found.buf)
+                g_snow_cb2_needs_barrier =
+                    (dev->get_resource_desc({ cb2_found.buf }).heap == reshade::api::memory_heap::default_);
+        }
+
+        ensure_snow_backup_textures(cmd->get_device());
+        g_snow_capture_done.store(true, std::memory_order_release);
+        if (!pre_capture_pending())
+            tl_cmd_states.clear();
+        update_tracking_cb();
+        log_msg("captured ch_snowIceBlend cleanly: t0/t1=%ux%u fmt=%u dispatch=%ux%ux%u cb_param=%u (cb1=%u cb2=%u)",
+                g_targets.snow_w, g_targets.snow_h, static_cast<unsigned>(g_targets.snow_fmt), gx, gy, gz, cb_param,
+                cb1_slot, cb2_slot);
+    }
+
+    reshade::api::device *dev = cmd->get_device();
+    if (g_snow_upload_buf.handle == 0 || g_upload_dev != dev)
+        return false;
+
+    if (g_snow_session_reset_backup.exchange(false, std::memory_order_acq_rel))
+    {
+        g_snow_backup_initialized = false;
+        g_snow_injected_active = false;
+        g_snow_uploaded_seq = 0;
+        g_snow_uploaded_lat = NAN;
+        g_snow_uploaded_lon = NAN;
+        g_snow_uploaded_cb = {};
+        g_snow_gpu_upload_pending = false;
+        g_snow_last_cb_read_ms = 0;
+        g_snow_logged_target = false;
+    }
+
+    thread_local uint64_t tl_snow_settings_ver = 0;
+    thread_local cswx::WeatherSettings tl_snow_settings{};
+    const uint64_t cur_ver = g_settings_ver.load(std::memory_order_acquire);
+    if (cur_ver != tl_snow_settings_ver)
+    {
+        const std::lock_guard lock(g_state_mutex);
+        tl_snow_settings = g_settings;
+        tl_snow_settings_ver = cur_ver;
+    }
+    const cswx::WeatherSettings &s = tl_snow_settings;
+
+    if (!session_on || !s.dynamic_clouds || s.provider != cswx::Provider::DwdIcon || !s.inject_snow)
+    {
+        g_redirect_snow_backups.store(false, std::memory_order_relaxed);
+        if (g_snow_injected_active && g_snow_backup_initialized)
+        {
+            restore_snow_from_backup(cmd);
+            g_snow_injected_active = false;
+            g_snow_backup_initialized = false;
+            g_snow_uploaded_seq = 0;
+            g_snow_uploaded_lat = NAN;
+            g_snow_uploaded_lon = NAN;
+            g_snow_uploaded_cb = {};
+            g_snow_gpu_upload_pending = false;
+            log_msg("intent [restore-snow]: restored stock MSFS snow maps from GPU backup");
+        }
+        return false;
+    }
+
+    const ULONGLONG now_ms = GetTickCount64();
+    CbBinding cb1{}, cb2{};
+    resolve_live_cbs(cmd_native, g_snow_cb1_slot, g_snow_last_cb1, cb1, g_snow_cb2_slot, g_snow_last_cb2, cb2);
+
+    CbTransform live_cb{};
+    uint64_t snap_seq = g_snow_cb_snap_seq.load(std::memory_order_acquire);
+    const bool same_cb = (cb1.buf != 0 && cb2.buf != 0 && cb1.buf == g_snow_last_read_cb1.buf &&
+                          cb1.offset == g_snow_last_read_cb1.offset && cb2.buf == g_snow_last_read_cb2.buf &&
+                          cb2.offset == g_snow_last_read_cb2.offset && g_snow_last_read_cb.valid &&
+                          (now_ms - g_snow_last_cb_read_ms) < 8ULL);
+    if (same_cb)
+    {
+        live_cb = g_snow_last_read_cb;
+    }
+    else if (!g_snow_cb1_needs_barrier && !g_snow_cb2_needs_barrier && cb1.buf != 0 && cb2.buf != 0 &&
+             read_cb_transform_direct(dev, cb1, cb2, live_cb))
+    {
+        g_snow_last_cb_read_ms = now_ms;
+        g_snow_last_read_cb1 = cb1;
+        g_snow_last_read_cb2 = cb2;
+        g_snow_last_read_cb = live_cb;
+        if (!g_snow_logged_cb)
+        {
+            g_snow_logged_cb = true;
+            double clat = NAN, clon = NAN;
+            decode_cb_center(live_cb, clat, clon);
+            const double Y = -static_cast<double>(live_cb.g117[1]);
+            const double u0 = static_cast<double>(live_cb.p0[1]) * Y + live_cb.p0[3];
+            const double v0 = static_cast<double>(live_cb.p2[1]) * Y + live_cb.p2[3];
+            log_msg("snow CB transform decoded: cb=(%.3f,%.3f) u0=%.4f v0=%.4f P0=(%.3e,%.3e,%.3e,%.3f) "
+                    "P2=(%.3e,%.3e,%.3e,%.3f)",
+                    clat, clon, u0, v0, live_cb.p0[0], live_cb.p0[1], live_cb.p0[2], live_cb.p0[3],
+                    live_cb.p2[0], live_cb.p2[1], live_cb.p2[2], live_cb.p2[3]);
+        }
+        {
+            const std::lock_guard lock(g_snow_transform_mutex);
+            g_snow_cb_snap = live_cb;
+        }
+        snap_seq = g_snow_cb_snap_seq.fetch_add(1, std::memory_order_release) + 1;
+    }
+    else
+    {
+        const std::lock_guard lock(g_snow_transform_mutex);
+        live_cb = g_snow_cb_snap;
+    }
+
+    double cb_lat = NAN, cb_lon = NAN;
+    const bool have_center = decode_cb_center(live_cb, cb_lat, cb_lon);
+    const uint64_t ready_seq = g_snow_staging_ready_seq.load(std::memory_order_acquire);
+    const char *sync_reason =
+        have_center
+            ? detect_transform_divergence(live_cb, g_snow_uploaded_cb, cb_lat, cb_lon, g_snow_uploaded_lat,
+                                          g_snow_uploaded_lon)
+            : nullptr;
+    bool need_sync = have_center && (sync_reason != nullptr || ready_seq == 0);
+
+    if (!need_sync)
+    {
+        if (ready_seq == 0)
+            return false;
+        if (!g_snow_backup_initialized)
+        {
+            snapshot_snow_to_backup(cmd);
+            log_msg("intent [snapshot-snow]: captured stock MSFS snow maps to GPU backup");
+        }
+        g_redirect_snow_backups.store(true, std::memory_order_relaxed);
+
+        if (ready_seq != g_snow_uploaded_seq)
+        {
+            const std::lock_guard lock(g_snow_staging_mutex);
+            if (g_snow_staging.empty() || g_snow_staging_fmt != g_targets.snow_fmt)
+                return false;
+            const char *stage_div =
+                have_center
+                    ? detect_transform_divergence(live_cb, g_snow_staging_cb, cb_lat, cb_lon, g_snow_staging_lat,
+                                                  g_snow_staging_lon)
+                    : nullptr;
+            if (stage_div != nullptr)
+            {
+                need_sync = true;
+            }
+            else
+            {
+                void *mapped = nullptr;
+                if (!dev->map_buffer_region(g_snow_upload_buf, 0, g_snow_upload_buf_bytes,
+                                            reshade::api::map_access::write_only, &mapped) ||
+                    !mapped)
+                    return false;
+                std::memcpy(mapped, g_snow_staging.data(),
+                            std::min<size_t>(g_snow_staging.size(), g_snow_upload_buf_bytes));
+                dev->unmap_buffer_region(g_snow_upload_buf);
+                g_snow_sync_row_len = g_snow_staging_row_len;
+                g_snow_uploaded_lat = g_snow_staging_lat;
+                g_snow_uploaded_lon = g_snow_staging_lon;
+                g_snow_uploaded_cb = g_snow_staging_cb;
+                g_snow_uploaded_seq = ready_seq;
+                g_snow_gpu_upload_pending = true;
+            }
+        }
+    }
+
+    if (need_sync)
+    {
+        double built_lat = NAN, built_lon = NAN;
+        uint32_t row_len = 0, nz = 0;
+        float max_val = 0.0f;
+        if (!generate_snow_staging(s, live_cb, g_targets.snow_w, g_targets.snow_h, g_targets.snow_fmt, built_lat,
+                                   built_lon, g_snow_sync_grid_table, g_snow_sync_buf, row_len, nz, max_val))
+            return false;
+
+        if (!g_snow_backup_initialized)
+        {
+            snapshot_snow_to_backup(cmd);
+            log_msg("intent [snapshot-snow]: captured stock MSFS snow maps to GPU backup");
+        }
+        g_redirect_snow_backups.store(true, std::memory_order_relaxed);
+
+        void *mapped = nullptr;
+        if (!dev->map_buffer_region(g_snow_upload_buf, 0, g_snow_upload_buf_bytes,
+                                    reshade::api::map_access::write_only, &mapped) ||
+            !mapped)
+            return false;
+        std::memcpy(mapped, g_snow_sync_buf.data(), std::min<size_t>(g_snow_sync_buf.size(), g_snow_upload_buf_bytes));
+        dev->unmap_buffer_region(g_snow_upload_buf);
+
+        uint64_t new_seq = 0;
+        {
+            const std::lock_guard lock(g_snow_staging_mutex);
+            g_snow_staging.swap(g_snow_sync_buf);
+            g_snow_staging_fmt = g_targets.snow_fmt;
+            g_snow_staging_w = g_targets.snow_w;
+            g_snow_staging_h = g_targets.snow_h;
+            g_snow_staging_row_len = row_len;
+            g_snow_staging_lat = built_lat;
+            g_snow_staging_lon = built_lon;
+            g_snow_staging_cb = live_cb;
+            g_snow_staging_cb_seq = snap_seq;
+            new_seq = g_snow_staging_ready_seq.fetch_add(1, std::memory_order_release) + 1;
+        }
+        g_snow_sync_row_len = row_len;
+        g_snow_uploaded_lat = built_lat;
+        g_snow_uploaded_lon = built_lon;
+        g_snow_uploaded_cb = live_cb;
+        g_snow_uploaded_seq = new_seq;
+        g_snow_gpu_upload_pending = true;
+        log_msg("intent [snow-sync]: cb=(%.3f,%.3f) nz=%u/%u max_cover=%.3f (seq=%llu)", built_lat, built_lon, nz,
+                g_targets.snow_w * g_targets.snow_h, max_val, static_cast<unsigned long long>(new_seq));
+    }
+
+    if (g_snow_gpu_upload_pending || !g_snow_injected_active)
+    {
+        const uint32_t rlen = g_snow_sync_row_len ? g_snow_sync_row_len : g_targets.snow_w;
+        tl_in_own_copy = true;
+        for (auto tex : g_targets.snow_maps)
+        {
+            if (tex.handle == 0)
+                continue;
+            cmd->barrier(tex, reshade::api::resource_usage::shader_resource, reshade::api::resource_usage::copy_dest);
+            cmd->copy_buffer_to_texture(g_snow_upload_buf, 0, rlen, g_targets.snow_h, tex, 0);
+            cmd->barrier(tex, reshade::api::resource_usage::copy_dest, reshade::api::resource_usage::shader_resource);
+        }
+        tl_in_own_copy = false;
+        g_snow_gpu_upload_pending = false;
+        g_snow_injected_active = true;
+    }
+
+    if (!g_snow_logged_target)
+    {
+        g_snow_logged_target = true;
+        log_msg("uploaded ICON snow maps to GPU (seq=%llu, %ux%u fmt=%u)",
+                static_cast<unsigned long long>(g_snow_uploaded_seq), g_targets.snow_w, g_targets.snow_h,
+                static_cast<unsigned>(g_targets.snow_fmt));
+    }
+    return false;
+}
+
 bool on_dispatch(reshade::api::command_list *cmd, uint32_t gx, uint32_t gy, uint32_t gz)
 {
     const uint64_t cmd_native = cmd->get_native();
-    if (cmd_native != tl_cloud_cmd && cmd_native != g_active_cloud_cmd.load(std::memory_order_relaxed))
+    const bool is_cloud =
+        (cmd_native == tl_cloud_cmd || cmd_native == g_active_cloud_cmd.load(std::memory_order_relaxed));
+    if (!is_cloud)
+    {
+        if (cmd_native == tl_snow_cmd || cmd_native == g_active_snow_cmd.load(std::memory_order_relaxed))
+            return handle_snow_dispatch(cmd, cmd_native, gx, gy, gz);
         return false;
+    }
 
     const bool session_on = g_session_active.load(std::memory_order_acquire);
     if (!g_capture_done.load(std::memory_order_acquire))
@@ -2293,7 +3210,8 @@ bool on_dispatch(reshade::api::command_list *cmd, uint32_t gx, uint32_t gy, uint
 
         ensure_backup_textures(cmd->get_device());
         g_capture_done.store(true, std::memory_order_release);
-        tl_cmd_states.clear();
+        if (!pre_capture_pending())
+            tl_cmd_states.clear();
         g_hook_active.store(session_on, std::memory_order_relaxed);
         update_tracking_cb();
         log_msg("captured weather maps cleanly: t5/t6 fmt=%u rain fmt=%u cb_param=%u (cb1=%u cb2=%u)",

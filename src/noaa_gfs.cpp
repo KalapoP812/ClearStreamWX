@@ -1000,6 +1000,7 @@ bool fill_grid_table(double lat_deg, double lon_deg, uint8_t *out)
                 prate = g_prev.prate_mmh[pt];
             }
             dst[kGridSlices] = prate;
+            dst[kGridSlices + 1] = 0.0f;
         }
     }
     cswx::smooth_grid_slices(out, kGridN, kGridSlices, kGridCellFloats, g_grid_smooth);

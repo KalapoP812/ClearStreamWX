@@ -98,6 +98,8 @@ struct Snapshot
     std::vector<uint8_t> clc_slice;
     bool has_prate = false;
     std::vector<float> prate_mmh;
+    bool has_snow = false;
+    std::vector<float> snow_m;
 };
 
 struct TotPrecCache
@@ -861,7 +863,7 @@ bool fetch_snapshot(HINTERNET hSession, Domain dom, int64_t cycle_utc_s, int fcs
     next.clc_slice.assign(static_cast<size_t>(cswx::kWeatherSlices) * npts, 0);
     next.prate_mmh.assign(npts, 0.0f);
 
-    // Build parallel job queue: indices 0..levels.size()-1 are CLC levels, plus TOT_PREC(fcst_hr) and optional prev TOT_PREC
+    // Build parallel job queue: CLC levels, TOT_PREC(fcst_hr), H_SNOW(fcst_hr), and optional prev TOT_PREC
     const int step_h = (fcst_hr > 78) ? 3 : 1;
     const int prev_hr = (fcst_hr >= step_h) ? (fcst_hr - step_h) : -1;
     const bool need_prev_tot =
@@ -872,13 +874,14 @@ bool fetch_snapshot(HINTERNET hSession, Domain dom, int64_t cycle_utc_s, int fcs
     std::atomic<size_t> next_job{0};
     const size_t n_lvls = sg.levels.size();
     const size_t job_tot_cur = n_lvls;
-    const size_t job_tot_prev = n_lvls + 1;
-    const size_t total_jobs = n_lvls + 1 + (need_prev_tot ? 1 : 0);
+    const size_t job_h_snow = n_lvls + 1;
+    const size_t job_tot_prev = n_lvls + 2;
+    const size_t total_jobs = n_lvls + 2 + (need_prev_tot ? 1 : 0);
 
     std::mutex merge_mtx;
     std::atomic<int> clc_ok{0};
-    std::vector<float> tot_cur, tot_prev;
-    bool got_tot_cur = false, got_tot_prev = false;
+    std::vector<float> tot_cur, tot_prev, snow_cur;
+    bool got_tot_cur = false, got_tot_prev = false, got_snow = false;
 
     if (prev_hr >= 0 && !need_prev_tot)
     {
@@ -936,6 +939,16 @@ bool fetch_snapshot(HINTERNET hSession, Domain dom, int64_t cycle_utc_s, int fcs
                     got_tot_cur = true;
                 }
             }
+            else if (j == job_h_snow)
+            {
+                std::vector<float> tmp;
+                if (download_and_decode(hConn, dom, run_tag, "H_SNOW", 0, step_cur, tmp) && tmp.size() == npts)
+                {
+                    const std::lock_guard lk(merge_mtx);
+                    snow_cur = std::move(tmp);
+                    got_snow = true;
+                }
+            }
             else if (j == job_tot_prev)
             {
                 std::vector<float> tmp;
@@ -976,12 +989,19 @@ bool fetch_snapshot(HINTERNET hSession, Domain dom, int64_t cycle_utc_s, int fcs
         g_tot_cache.values = std::move(tot_cur);
     }
 
+    if (got_snow)
+    {
+        next.snow_m = std::move(snow_cur);
+        next.has_snow = true;
+    }
+
     next.ready = true;
     const bool has_prate = next.has_prate;
+    const bool has_snow = next.has_snow;
     out = std::move(next);
     emit_log(std::string("dwd-icon: ") + (dom == Domain::Eu ? "ICON-EU (~6.5 km)" : "ICON-Global (~13 km)") +
              " ready (" + std::to_string(clc_ok.load()) + "/" + std::to_string(n_lvls) + " levels" +
-             (has_prate ? ", +TOT_PREC" : "") + ", " + run_tag + " f" + fstr + ")");
+             (has_prate ? ", +TOT_PREC" : "") + (has_snow ? ", +H_SNOW" : "") + ", " + run_tag + " f" + fstr + ")");
     return true;
 }
 
@@ -1308,7 +1328,9 @@ bool fill_grid_table(double lat_deg, double lon_deg, uint8_t *out)
     const int clat = std::clamp(static_cast<int>(std::lround(lat_deg / step_deg)), -max_lat_i, max_lat_i);
     const int clon = static_cast<int>(std::lround(lon_deg / step_deg));
 
-    const uint32_t header[4] = { kGridMagic, static_cast<uint32_t>(grid_n), static_cast<uint32_t>(kGridSlices), 0 };
+    const bool have_snow = g_prev.has_snow || (have_pair && g_next.has_snow);
+    const uint32_t header[4] = { kGridMagic, static_cast<uint32_t>(grid_n), static_cast<uint32_t>(kGridSlices),
+                               have_snow ? 1u : 0u };
     const float params0[4] = { static_cast<float>(clon), static_cast<float>(clat), static_cast<float>(half_grid),
                                static_cast<float>(1.0 / step_deg) };
     const float params1[4] = { g_scatter, g_cell_blend, static_cast<float>(n_lon_cells),
@@ -1350,6 +1372,14 @@ bool fill_grid_table(double lat_deg, double lon_deg, uint8_t *out)
             else if (g_prev.has_prate)
                 prate = g_prev.prate_mmh[pt];
             dst[kGridSlices] = prate;
+            float snow_m = 0.0f;
+            if (g_prev.has_snow && have_pair && g_next.has_snow)
+                snow_m = static_cast<float>(g_prev.snow_m[pt] + alpha * (g_next.snow_m[pt] - g_prev.snow_m[pt]));
+            else if (have_pair && g_next.has_snow)
+                snow_m = g_next.snow_m[pt];
+            else if (g_prev.has_snow)
+                snow_m = g_prev.snow_m[pt];
+            dst[kGridSlices + 1] = std::max(0.0f, snow_m);
         }
     }
     cswx::smooth_grid_slices(out, grid_n, kGridSlices, kGridCellFloats, g_grid_smooth);

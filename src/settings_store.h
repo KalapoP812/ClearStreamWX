@@ -75,6 +75,8 @@ inline WeatherSettings load_settings_ini()
                 s.provider = (f >= 0.5f) ? Provider::DwdIcon : Provider::NoaaGfs;
             else if (key == "icon_eu")
                 s.icon_eu = f > 0.0f;
+            else if (key == "inject_snow")
+                s.inject_snow = f > 0.0f;
             else if (key == "historical")
                 s.historical = f > 0.0f;
             else if (key == "scatter")
@@ -104,6 +106,7 @@ inline bool save_settings_ini(const WeatherSettings &s)
     out << "dynamic_clouds = " << (s.dynamic_clouds ? 1 : 0) << "\n";
     out << "provider = " << static_cast<uint32_t>(s.provider) << "\n";
     out << "icon_eu = " << (s.icon_eu ? 1 : 0) << "\n";
+    out << "inject_snow = " << (s.inject_snow ? 1 : 0) << "\n";
     out << "historical = " << (s.historical ? 1 : 0) << "\n";
     out << "scatter = " << s.scatter << "\n";
     out << "cell_blend = " << s.cell_blend << "\n";
@@ -173,6 +176,7 @@ public:
         view_->dynamic_clouds = s.dynamic_clouds ? 1u : 0u;
         view_->provider = static_cast<uint32_t>(s.provider);
         view_->icon_eu = s.icon_eu ? 1u : 0u;
+        view_->inject_snow = s.inject_snow ? 1u : 0u;
         view_->historical = s.historical ? 1u : 0u;
         view_->scatter = s.scatter;
         view_->cell_blend = s.cell_blend;
@@ -190,6 +194,7 @@ public:
         s.dynamic_clouds = view_->dynamic_clouds != 0;
         s.provider = (view_->provider >= 1) ? Provider::DwdIcon : Provider::NoaaGfs;
         s.icon_eu = view_->icon_eu != 0;
+        s.inject_snow = view_->inject_snow != 0;
         s.historical = view_->historical != 0;
         s.scatter = std::clamp(view_->scatter, 0.0f, 1.0f);
         s.cell_blend = std::clamp(view_->cell_blend, 0.0f, 1.0f);

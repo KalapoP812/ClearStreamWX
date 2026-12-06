@@ -8,7 +8,7 @@ namespace dwd_icon
 {
 constexpr int kMaxGridN = 65;
 constexpr int kGridSlices = 31;
-constexpr int kGridCellFloats = kGridSlices + 1;
+constexpr int kGridCellFloats = kGridSlices + 2;  // 31 cloud slices + surface rain rate (mm/h) + snow depth (m)
 constexpr uint32_t kGridMagic = 0x52474D4Fu;  // 'OMGR'
 constexpr size_t kMaxGridTableBytes = 64 + static_cast<size_t>(kMaxGridN) * kMaxGridN * kGridCellFloats * sizeof(float);
 

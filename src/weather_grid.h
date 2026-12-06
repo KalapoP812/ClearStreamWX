@@ -10,14 +10,14 @@
 namespace cswx
 {
 constexpr int kWeatherSlices = 31;
-constexpr int kGridCellFloats = kWeatherSlices + 1;  // 31 cloud slices + 1 surface precip rate (mm/h)
+constexpr int kGridCellFloats = kWeatherSlices + 2;  // 31 cloud slices + precip rate (mm/h) + snow depth (m)
 constexpr int kMaxGridN = 65;
 constexpr uint32_t kGridMagic = 0x52474D4Fu;
 constexpr size_t kMaxGridTableBytes = 64 + static_cast<size_t>(kMaxGridN) * kMaxGridN * kGridCellFloats * sizeof(float);
 
 constexpr wchar_t kIpcMappingName[] = L"Local\\ClearStreamWX_IPC_v1";
 constexpr uint32_t kIpcMagic = 0x58575343u;  // 'CSWX'
-constexpr uint32_t kIpcVersion = 5;
+constexpr uint32_t kIpcVersion = 6;
 
 enum class Provider : uint32_t
 {
@@ -30,6 +30,7 @@ struct WeatherSettings
     bool dynamic_clouds = false;
     Provider provider = Provider::NoaaGfs;
     bool icon_eu = true;
+    bool inject_snow = true;
     bool historical = false;
     float scatter = 1.0f;
     float cell_blend = 0.75f;
@@ -47,6 +48,7 @@ struct SharedState
     uint32_t dynamic_clouds;
     uint32_t provider;      // 0 = NOAA GFS, 1 = DWD ICON
     uint32_t icon_eu;
+    uint32_t inject_snow;
     uint32_t historical;
     float scatter;
     float cell_blend;

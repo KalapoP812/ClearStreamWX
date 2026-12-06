@@ -36,6 +36,7 @@ enum ControlId
     ID_BTN_DATA_DIR = 116,
     ID_LBL_STATUS = 117,
     ID_LBL_LOG = 118,
+    ID_CHK_ICON_SNOW = 119,
     ID_TIMER_POLL = 1
 };
 
@@ -56,6 +57,7 @@ void sync_ui_from_settings(HWND hwnd)
     SendDlgItemMessageW(hwnd, ID_CHK_DYNAMIC, BM_SETCHECK, g_settings.dynamic_clouds ? BST_CHECKED : BST_UNCHECKED, 0);
     SendDlgItemMessageW(hwnd, ID_CMB_PROVIDER, CB_SETCURSEL, static_cast<WPARAM>(g_settings.provider), 0);
     SendDlgItemMessageW(hwnd, ID_CHK_ICON_EU, BM_SETCHECK, g_settings.icon_eu ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendDlgItemMessageW(hwnd, ID_CHK_ICON_SNOW, BM_SETCHECK, g_settings.inject_snow ? BST_CHECKED : BST_UNCHECKED, 0);
     SendDlgItemMessageW(hwnd, ID_CHK_HISTORICAL, BM_SETCHECK, g_settings.historical ? BST_CHECKED : BST_UNCHECKED, 0);
 
     const int sc = static_cast<int>(std::lround(g_settings.scatter * 100.0f));
@@ -84,6 +86,8 @@ void sync_ui_from_settings(HWND hwnd)
     const BOOL dyn = g_settings.dynamic_clouds ? TRUE : FALSE;
     EnableWindow(GetDlgItem(hwnd, ID_CMB_PROVIDER), dyn);
     EnableWindow(GetDlgItem(hwnd, ID_CHK_ICON_EU),
+                 dyn && (g_settings.provider == cswx::Provider::DwdIcon) ? TRUE : FALSE);
+    EnableWindow(GetDlgItem(hwnd, ID_CHK_ICON_SNOW),
                  dyn && (g_settings.provider == cswx::Provider::DwdIcon) ? TRUE : FALSE);
     EnableWindow(GetDlgItem(hwnd, ID_CHK_HISTORICAL), dyn);
     EnableWindow(GetDlgItem(hwnd, ID_SLD_SCATTER), dyn);
@@ -156,6 +160,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         y += 32;
 
         add_ctrl(hwnd, L"BUTTON", L"Use ICON-EU (0.0625°) in Europe", BS_AUTOCHECKBOX, 36, y, 380, 22, ID_CHK_ICON_EU);
+        y += 26;
+        add_ctrl(hwnd, L"BUTTON", L"Inject Snow Cover from ICON (Experimental)", BS_AUTOCHECKBOX, 36, y, 380, 22,
+                 ID_CHK_ICON_SNOW);
         y += 28;
         add_ctrl(hwnd, L"BUTTON", L"24h Historical Weather (follow sim UTC clock)", BS_AUTOCHECKBOX, 18, y, 420, 22,
                  ID_CHK_HISTORICAL);
@@ -206,6 +213,11 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         else if (id == ID_CHK_ICON_EU && code == BN_CLICKED)
         {
             g_settings.icon_eu = (SendDlgItemMessageW(hwnd, id, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            push_settings();
+        }
+        else if (id == ID_CHK_ICON_SNOW && code == BN_CLICKED)
+        {
+            g_settings.inject_snow = (SendDlgItemMessageW(hwnd, id, BM_GETCHECK, 0, 0) == BST_CHECKED);
             push_settings();
         }
         else if (id == ID_CHK_HISTORICAL && code == BN_CLICKED)
@@ -296,7 +308,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow)
     wc.lpszClassName = L"ClearStreamWXWindow";
     RegisterClassExW(&wc);
 
-    RECT rc = { 0, 0, 480, 470 };
+    RECT rc = { 0, 0, 480, 496 };
     AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
     g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"ClearStream WX v0.1.3",
                              WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT,
