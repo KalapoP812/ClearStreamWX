@@ -17,7 +17,7 @@ constexpr size_t kMaxGridTableBytes = 64 + static_cast<size_t>(kMaxGridN) * kMax
 
 constexpr wchar_t kIpcMappingName[] = L"Local\\ClearStreamWX_IPC_v1";
 constexpr uint32_t kIpcMagic = 0x58575343u;  // 'CSWX'
-constexpr uint32_t kIpcVersion = 6;
+constexpr uint32_t kIpcVersion = 7;
 
 enum class Provider : uint32_t
 {
@@ -31,6 +31,7 @@ struct WeatherSettings
     Provider provider = Provider::NoaaGfs;
     bool icon_eu = true;
     bool inject_snow = true;
+    bool persistent_wetness = true;
     bool historical = false;
     float scatter = 1.0f;
     float cell_blend = 0.75f;
@@ -49,6 +50,7 @@ struct SharedState
     uint32_t provider;      // 0 = NOAA GFS, 1 = DWD ICON
     uint32_t icon_eu;
     uint32_t inject_snow;
+    uint32_t persistent_wetness;
     uint32_t historical;
     float scatter;
     float cell_blend;

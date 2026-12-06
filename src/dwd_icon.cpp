@@ -100,6 +100,13 @@ struct Snapshot
     std::vector<float> prate_mmh;
     bool has_snow = false;
     std::vector<float> snow_m;
+    bool has_surface_met = false;
+    std::vector<float> temp_c;
+    std::vector<float> rh_pct;
+    std::vector<float> wind_ms;
+    std::vector<float> clct_pct;
+    int past_hours = 0;
+    std::array<std::vector<float>, 6> past_rain_mm;
 };
 
 struct TotPrecCache
@@ -127,6 +134,7 @@ ULONGLONG g_failed_tick = 0;
 float g_scatter = 0.5f;
 float g_cell_blend = 0.75f;
 float g_grid_smooth = 0.0f;
+std::atomic<uint64_t> g_data_seq{0};
 LogFn g_log;
 
 StaticGrid g_eu_static;
@@ -134,7 +142,39 @@ StaticGrid g_gl_static;
 Snapshot g_prev;
 Snapshot g_next;
 Snapshot g_prefetch;
-TotPrecCache g_tot_cache;
+std::vector<TotPrecCache> g_tot_lru;
+
+const std::vector<float> *find_tot_cache(Domain dom, int64_t cyc, int hr)
+{
+    for (const auto &c : g_tot_lru)
+    {
+        if (c.domain == dom && c.cycle_utc_s == cyc && c.fcst_hr == hr)
+            return &c.values;
+    }
+    return nullptr;
+}
+
+void put_tot_cache(Domain dom, int64_t cyc, int hr, std::vector<float> vals)
+{
+    if (vals.empty())
+        return;
+    for (auto &c : g_tot_lru)
+    {
+        if (c.domain == dom && c.cycle_utc_s == cyc && c.fcst_hr == hr)
+        {
+            c.values = std::move(vals);
+            return;
+        }
+    }
+    if (g_tot_lru.size() >= 18)
+        g_tot_lru.erase(g_tot_lru.begin());
+    TotPrecCache entry;
+    entry.domain = dom;
+    entry.cycle_utc_s = cyc;
+    entry.fcst_hr = hr;
+    entry.values = std::move(vals);
+    g_tot_lru.push_back(std::move(entry));
+}
 
 void emit_log(const std::string &msg)
 {
@@ -863,31 +903,117 @@ bool fetch_snapshot(HINTERNET hSession, Domain dom, int64_t cycle_utc_s, int fcs
     next.clc_slice.assign(static_cast<size_t>(cswx::kWeatherSlices) * npts, 0);
     next.prate_mmh.assign(npts, 0.0f);
 
-    // Build parallel job queue: CLC levels, TOT_PREC(fcst_hr), H_SNOW(fcst_hr), and optional prev TOT_PREC
     const int step_h = (fcst_hr > 78) ? 3 : 1;
-    const int prev_hr = (fcst_hr >= step_h) ? (fcst_hr - step_h) : -1;
-    const bool need_prev_tot =
-        (prev_hr >= 0) &&
-        !(g_tot_cache.domain == dom && g_tot_cache.cycle_utc_s == cycle_utc_s && g_tot_cache.fcst_hr == prev_hr &&
-          g_tot_cache.values.size() == npts);
+    const int cyc_step_h = (dom == Domain::Eu) ? 3 : 6;
+    const int64_t prev_cyc_utc_s = cycle_utc_s - static_cast<int64_t>(cyc_step_h) * 3600LL;
+    const std::string prev_run_tag = format_utc_tag(prev_cyc_utc_s);
+
+    struct PrecipSlotReq
+    {
+        int64_t cyc = 0;
+        std::string tag;
+        int hr = -1;
+        bool valid = false;
+        bool from_cache = false;
+        std::vector<float> data;
+    };
+    struct BinPair
+    {
+        int right_slot = -1;
+        int left_slot = -1;
+    };
+
+    std::vector<PrecipSlotReq> prec_slots;
+    auto ensure_slot = [&](int64_t cyc, const std::string &tag, int hr) -> int {
+        for (size_t i = 0; i < prec_slots.size(); ++i)
+        {
+            if (prec_slots[i].cyc == cyc && prec_slots[i].hr == hr)
+                return static_cast<int>(i);
+        }
+        PrecipSlotReq req;
+        req.cyc = cyc;
+        req.tag = tag;
+        req.hr = hr;
+        if (hr == 0)
+        {
+            req.data.assign(npts, 0.0f);
+            req.from_cache = true;
+            req.valid = true;
+        }
+        else if (const auto *cached = find_tot_cache(dom, cyc, hr); cached && cached->size() == npts)
+        {
+            req.data = *cached;
+            req.from_cache = true;
+            req.valid = true;
+        }
+        prec_slots.push_back(std::move(req));
+        return static_cast<int>(prec_slots.size() - 1);
+    };
+
+    std::array<BinPair, 6> bins{};
+    int num_bins = 0;
+    if (fcst_hr > 78)
+    {
+        bins[0].right_slot = ensure_slot(cycle_utc_s, run_tag, fcst_hr);
+        bins[0].left_slot = ensure_slot(cycle_utc_s, run_tag, fcst_hr - step_h);
+        num_bins = 1;
+    }
+    else
+    {
+        bool prev_cyc_checked = false;
+        bool prev_cyc_ok = false;
+        for (int b = 0; b < 6; ++b)
+        {
+            const int r_cur = fcst_hr - b;
+            const int l_cur = r_cur - 1;
+            if (l_cur >= 0)
+            {
+                bins[static_cast<size_t>(b)].right_slot = ensure_slot(cycle_utc_s, run_tag, r_cur);
+                bins[static_cast<size_t>(b)].left_slot = ensure_slot(cycle_utc_s, run_tag, l_cur);
+                num_bins = b + 1;
+            }
+            else
+            {
+                const int r_prev = cyc_step_h + r_cur;
+                const int l_prev = cyc_step_h + l_cur;
+                if (l_prev < 0)
+                    break;
+                if (!prev_cyc_checked)
+                {
+                    prev_cyc_checked = true;
+                    prev_cyc_ok = cycle_step_available(hSession, dom, prev_run_tag, r_prev);
+                }
+                if (!prev_cyc_ok)
+                    break;
+                bins[static_cast<size_t>(b)].right_slot = ensure_slot(prev_cyc_utc_s, prev_run_tag, r_prev);
+                bins[static_cast<size_t>(b)].left_slot = ensure_slot(prev_cyc_utc_s, prev_run_tag, l_prev);
+                num_bins = b + 1;
+            }
+        }
+    }
+
+    std::vector<int> prec_download_slots;
+    for (int sidx = 0; sidx < static_cast<int>(prec_slots.size()); ++sidx)
+    {
+        if (!prec_slots[static_cast<size_t>(sidx)].from_cache)
+            prec_download_slots.push_back(sidx);
+    }
 
     std::atomic<size_t> next_job{0};
     const size_t n_lvls = sg.levels.size();
-    const size_t job_tot_cur = n_lvls;
-    const size_t job_h_snow = n_lvls + 1;
-    const size_t job_tot_prev = n_lvls + 2;
-    const size_t total_jobs = n_lvls + 2 + (need_prev_tot ? 1 : 0);
+    const size_t job_h_snow = n_lvls;
+    const size_t job_t2m = n_lvls + 1;
+    const size_t job_rh2m = n_lvls + 2;
+    const size_t job_u10m = n_lvls + 3;
+    const size_t job_v10m = n_lvls + 4;
+    const size_t job_clct = n_lvls + 5;
+    const size_t job_prec_base = n_lvls + 6;
+    const size_t total_jobs = job_prec_base + prec_download_slots.size();
 
     std::mutex merge_mtx;
     std::atomic<int> clc_ok{0};
-    std::vector<float> tot_cur, tot_prev, snow_cur;
-    bool got_tot_cur = false, got_tot_prev = false, got_snow = false;
-
-    if (prev_hr >= 0 && !need_prev_tot)
-    {
-        tot_prev = g_tot_cache.values;
-        got_tot_prev = true;
-    }
+    std::vector<float> snow_cur, t2m_cur, rh_cur, u10_cur, v10_cur, clct_cur;
+    bool got_snow = false, got_t2m = false, got_rh = false, got_u10 = false, got_v10 = false, got_clct = false;
 
     auto worker_fn = [&]() {
         HINTERNET hConn = WinHttpConnect(hSession, L"opendata.dwd.de", INTERNET_DEFAULT_HTTPS_PORT, 0);
@@ -929,16 +1055,6 @@ bool fetch_snapshot(HINTERNET hSession, Domain dom, int64_t cycle_utc_s, int fcs
                 }
                 clc_ok.fetch_add(1, std::memory_order_relaxed);
             }
-            else if (j == job_tot_cur)
-            {
-                std::vector<float> tmp;
-                if (download_and_decode(hConn, dom, run_tag, "TOT_PREC", 0, step_cur, tmp) && tmp.size() == npts)
-                {
-                    const std::lock_guard lk(merge_mtx);
-                    tot_cur = std::move(tmp);
-                    got_tot_cur = true;
-                }
-            }
             else if (j == job_h_snow)
             {
                 std::vector<float> tmp;
@@ -949,15 +1065,67 @@ bool fetch_snapshot(HINTERNET hSession, Domain dom, int64_t cycle_utc_s, int fcs
                     got_snow = true;
                 }
             }
-            else if (j == job_tot_prev)
+            else if (j == job_t2m)
             {
                 std::vector<float> tmp;
-                if (download_and_decode(hConn, dom, run_tag, "TOT_PREC", 0, format_step_file(prev_hr), tmp) &&
+                if (download_and_decode(hConn, dom, run_tag, "T_2M", 0, step_cur, tmp) && tmp.size() == npts)
+                {
+                    const std::lock_guard lk(merge_mtx);
+                    t2m_cur = std::move(tmp);
+                    got_t2m = true;
+                }
+            }
+            else if (j == job_rh2m)
+            {
+                std::vector<float> tmp;
+                if (download_and_decode(hConn, dom, run_tag, "RELHUM_2M", 0, step_cur, tmp) && tmp.size() == npts)
+                {
+                    const std::lock_guard lk(merge_mtx);
+                    rh_cur = std::move(tmp);
+                    got_rh = true;
+                }
+            }
+            else if (j == job_u10m)
+            {
+                std::vector<float> tmp;
+                if (download_and_decode(hConn, dom, run_tag, "U_10M", 0, step_cur, tmp) && tmp.size() == npts)
+                {
+                    const std::lock_guard lk(merge_mtx);
+                    u10_cur = std::move(tmp);
+                    got_u10 = true;
+                }
+            }
+            else if (j == job_v10m)
+            {
+                std::vector<float> tmp;
+                if (download_and_decode(hConn, dom, run_tag, "V_10M", 0, step_cur, tmp) && tmp.size() == npts)
+                {
+                    const std::lock_guard lk(merge_mtx);
+                    v10_cur = std::move(tmp);
+                    got_v10 = true;
+                }
+            }
+            else if (j == job_clct)
+            {
+                std::vector<float> tmp;
+                if (download_and_decode(hConn, dom, run_tag, "CLCT", 0, step_cur, tmp) && tmp.size() == npts)
+                {
+                    const std::lock_guard lk(merge_mtx);
+                    clct_cur = std::move(tmp);
+                    got_clct = true;
+                }
+            }
+            else
+            {
+                const int sidx = prec_download_slots[j - job_prec_base];
+                const auto &req = prec_slots[static_cast<size_t>(sidx)];
+                std::vector<float> tmp;
+                if (download_and_decode(hConn, dom, req.tag, "TOT_PREC", 0, format_step_file(req.hr), tmp) &&
                     tmp.size() == npts)
                 {
                     const std::lock_guard lk(merge_mtx);
-                    tot_prev = std::move(tmp);
-                    got_tot_prev = true;
+                    prec_slots[static_cast<size_t>(sidx)].data = std::move(tmp);
+                    prec_slots[static_cast<size_t>(sidx)].valid = true;
                 }
             }
         }
@@ -974,19 +1142,34 @@ bool fetch_snapshot(HINTERNET hSession, Domain dom, int64_t cycle_utc_s, int fcs
     if (should_abort() || clc_ok.load() == 0)
         return false;
 
-    if (got_tot_cur && fcst_hr > 0 && got_tot_prev)
+    for (const auto &ps : prec_slots)
     {
-        const float inv_dt = 1.0f / static_cast<float>(step_h);
-        for (size_t i = 0; i < npts; ++i)
-            next.prate_mmh[i] = std::max(0.0f, (tot_cur[i] - tot_prev[i]) * inv_dt);
-        next.has_prate = true;
+        if (ps.valid && !ps.from_cache && ps.hr > 0)
+            put_tot_cache(dom, ps.cyc, ps.hr, ps.data);
     }
-    if (got_tot_cur)
+
+    int contig_bins = 0;
+    for (int b = 0; b < num_bins; ++b)
     {
-        g_tot_cache.domain = dom;
-        g_tot_cache.cycle_utc_s = cycle_utc_s;
-        g_tot_cache.fcst_hr = fcst_hr;
-        g_tot_cache.values = std::move(tot_cur);
+        const int rs = bins[static_cast<size_t>(b)].right_slot;
+        const int ls = bins[static_cast<size_t>(b)].left_slot;
+        if (rs < 0 || ls < 0 || !prec_slots[static_cast<size_t>(rs)].valid || !prec_slots[static_cast<size_t>(ls)].valid)
+            break;
+        const auto &rdat = prec_slots[static_cast<size_t>(rs)].data;
+        const auto &ldat = prec_slots[static_cast<size_t>(ls)].data;
+        auto &dst = next.past_rain_mm[static_cast<size_t>(b)];
+        dst.resize(npts);
+        for (size_t i = 0; i < npts; ++i)
+            dst[i] = std::max(0.0f, rdat[i] - ldat[i]);
+        contig_bins = b + 1;
+    }
+    next.past_hours = contig_bins;
+    if (contig_bins > 0)
+    {
+        const float inv_dt = (fcst_hr > 78) ? (1.0f / static_cast<float>(step_h)) : 1.0f;
+        for (size_t i = 0; i < npts; ++i)
+            next.prate_mmh[i] = next.past_rain_mm[0][i] * inv_dt;
+        next.has_prate = true;
     }
 
     if (got_snow)
@@ -995,13 +1178,32 @@ bool fetch_snapshot(HINTERNET hSession, Domain dom, int64_t cycle_utc_s, int fcs
         next.has_snow = true;
     }
 
+    if (got_t2m && got_rh && got_u10 && got_v10)
+    {
+        next.temp_c.resize(npts);
+        next.rh_pct.resize(npts);
+        next.wind_ms.resize(npts);
+        next.clct_pct.resize(npts);
+        for (size_t i = 0; i < npts; ++i)
+        {
+            next.temp_c[i] = t2m_cur[i] - 273.15f;
+            next.rh_pct[i] = std::clamp(rh_cur[i], 0.0f, 100.0f);
+            next.wind_ms[i] = std::hypot(u10_cur[i], v10_cur[i]);
+            next.clct_pct[i] = got_clct ? std::clamp(clct_cur[i], 0.0f, 100.0f) : 50.0f;
+        }
+        next.has_surface_met = true;
+    }
+
     next.ready = true;
     const bool has_prate = next.has_prate;
     const bool has_snow = next.has_snow;
+    const bool has_met = next.has_surface_met;
+    const int ph = next.past_hours;
     out = std::move(next);
     emit_log(std::string("dwd-icon: ") + (dom == Domain::Eu ? "ICON-EU (~6.5 km)" : "ICON-Global (~13 km)") +
              " ready (" + std::to_string(clc_ok.load()) + "/" + std::to_string(n_lvls) + " levels" +
-             (has_prate ? ", +TOT_PREC" : "") + (has_snow ? ", +H_SNOW" : "") + ", " + run_tag + " f" + fstr + ")");
+             (has_prate ? ", +TOT_PREC" : "") + (ph > 0 ? ("(" + std::to_string(ph) + "h)") : "") +
+             (has_snow ? ", +H_SNOW" : "") + (has_met ? ", +MET" : "") + ", " + run_tag + " f" + fstr + ")");
     return true;
 }
 
@@ -1046,10 +1248,11 @@ void worker()
                 const Domain d = desired_domain(g_use_eu, g_pos_lat, g_pos_lon);
                 const int64_t t = current_target_utc_s();
                 const int step_h = (g_prev.ready && g_prev.fcst_hr >= 78) ? 3 : 1;
+                const int64_t grace_s = g_historical ? 0LL : 60LL;
                 const bool domain_mismatch = g_prev.ready && g_prev.domain != d;
                 const bool stale =
                     !g_prev.ready || domain_mismatch || t < (g_prev.cycle_utc_s + static_cast<int64_t>(g_prev.fcst_hr) * 3600LL) ||
-                    t >= (g_prev.cycle_utc_s + static_cast<int64_t>(g_prev.fcst_hr + step_h) * 3600LL + 60LL);
+                    t >= (g_prev.cycle_utc_s + static_cast<int64_t>(g_prev.fcst_hr + step_h) * 3600LL + grace_s);
                 return stale;
             });
             if (!g_running)
@@ -1070,6 +1273,7 @@ void worker()
                     g_prev = std::move(g_next);
                     g_next = g_prefetch.ready ? std::move(g_prefetch) : Snapshot{};
                     g_prefetch = Snapshot{};
+                    g_data_seq.fetch_add(1, std::memory_order_release);
                 }
             }
 
@@ -1077,8 +1281,9 @@ void worker()
             {
                 const int64_t prev_t = g_prev.cycle_utc_s + static_cast<int64_t>(g_prev.fcst_hr) * 3600LL;
                 const int step_h = (g_prev.fcst_hr >= 78) ? 3 : 1;
+                const int64_t grace_s = g_historical ? 0LL : 300LL;
                 if (g_prev.domain != dom || target_s < prev_t ||
-                    target_s >= prev_t + static_cast<int64_t>(step_h) * 3600LL + 300LL)
+                    target_s >= prev_t + static_cast<int64_t>(step_h) * 3600LL + grace_s)
                 {
                     need_prev = true;
                 }
@@ -1120,7 +1325,11 @@ void worker()
             const std::lock_guard lk(g_mutex);
             if (!g_running || !g_active)
                 return true;
-            return desired_domain(g_use_eu, g_pos_lat, g_pos_lon) != dom;
+            if (desired_domain(g_use_eu, g_pos_lat, g_pos_lon) != dom)
+                return true;
+            if (g_historical && std::abs(current_target_utc_s() - target_s) >= 3600LL)
+                return true;
+            return false;
         };
 
         StaticGrid &sg = (dom == Domain::Eu) ? g_eu_static : g_gl_static;
@@ -1144,6 +1353,7 @@ void worker()
                     g_prev = std::move(dl);
                     g_next = Snapshot{};
                     g_prefetch = Snapshot{};
+                    g_data_seq.fetch_add(1, std::memory_order_release);
                 }
             }
             else
@@ -1167,7 +1377,10 @@ void worker()
             {
                 const std::lock_guard lock(g_mutex);
                 if (desired_domain(g_use_eu, g_pos_lat, g_pos_lon) == dom)
+                {
                     g_next = std::move(dl);
+                    g_data_seq.fetch_add(1, std::memory_order_release);
+                }
             }
             else
             {
@@ -1296,6 +1509,11 @@ void set_time(int64_t sim_utc_s, bool historical)
         g_cv.notify_one();
 }
 
+uint64_t data_version()
+{
+    return g_data_seq.load(std::memory_order_acquire);
+}
+
 bool fill_grid_table(double lat_deg, double lon_deg, uint8_t *out)
 {
     std::memset(out, 0, kMaxGridTableBytes);
@@ -1383,6 +1601,67 @@ bool fill_grid_table(double lat_deg, double lon_deg, uint8_t *out)
         }
     }
     cswx::smooth_grid_slices(out, grid_n, kGridSlices, kGridCellFloats, g_grid_smooth);
+    return true;
+}
+
+bool query_surface_weather(double lat_deg, double lon_deg, int64_t sim_utc_s, SurfaceWeather &out)
+{
+    out = {};
+    if (!std::isfinite(lat_deg) || !std::isfinite(lon_deg))
+        return false;
+
+    const std::lock_guard lock(g_mutex);
+    if (!g_prev.ready)
+        return false;
+
+    const Domain dom = g_prev.domain;
+    const StaticGrid &sg = (dom == Domain::Eu) ? g_eu_static : g_gl_static;
+    if (!sg.ready)
+        return false;
+
+    const int64_t target_s = (sim_utc_s > 0 && g_historical) ? sim_utc_s : current_target_utc_s();
+    const int step_h = (g_prev.fcst_hr >= 78) ? 3 : 1;
+    const bool have_pair = g_next.ready && g_next.domain == dom && g_next.cycle_utc_s == g_prev.cycle_utc_s &&
+                           g_next.fcst_hr == g_prev.fcst_hr + step_h;
+    const double span_s = static_cast<double>(step_h) * 3600.0;
+    const double alpha =
+        have_pair
+            ? std::clamp(static_cast<double>(target_s - (g_prev.cycle_utc_s + static_cast<int64_t>(g_prev.fcst_hr) * 3600LL)) /
+                             span_s,
+                         0.0, 1.0)
+            : 0.0;
+
+    const size_t pt = find_nearest_icosahedral(sg, lat_deg, lon_deg);
+    auto interp_val = [&](const std::vector<float> &a, bool ha, const std::vector<float> &b, bool hb, float def) {
+        if (ha && have_pair && hb)
+            return static_cast<float>(a[pt] + alpha * (b[pt] - a[pt]));
+        if (have_pair && hb)
+            return b[pt];
+        if (ha)
+            return a[pt];
+        return def;
+    };
+
+    out.rain_now_mmh = interp_val(g_prev.prate_mmh, g_prev.has_prate, g_next.prate_mmh, g_next.has_prate, 0.0f);
+    out.temp_c = interp_val(g_prev.temp_c, g_prev.has_surface_met, g_next.temp_c, g_next.has_surface_met, 15.0f);
+    out.rh_pct = interp_val(g_prev.rh_pct, g_prev.has_surface_met, g_next.rh_pct, g_next.has_surface_met, 65.0f);
+    out.wind_ms = interp_val(g_prev.wind_ms, g_prev.has_surface_met, g_next.wind_ms, g_next.has_surface_met, 3.0f);
+    out.clct_pct = interp_val(g_prev.clct_pct, g_prev.has_surface_met, g_next.clct_pct, g_next.has_surface_met, 50.0f);
+    out.has_surface_met = g_prev.has_surface_met || (have_pair && g_next.has_surface_met);
+    out.data_seq = g_data_seq.load(std::memory_order_acquire);
+    const int64_t prev_t = g_prev.cycle_utc_s + static_cast<int64_t>(g_prev.fcst_hr) * 3600LL;
+    const int64_t cover_grace_s = g_historical ? 60LL : 300LL;
+    out.covers_target = (target_s >= prev_t - 60LL &&
+                         target_s < prev_t + static_cast<int64_t>(step_h) * 3600LL + cover_grace_s);
+
+    const Snapshot &hist_snap = (have_pair && g_next.past_hours > 0 && alpha > 0.5) ? g_next : g_prev;
+    out.past_hours = hist_snap.past_hours;
+    for (int b = 0; b < hist_snap.past_hours && b < 6; ++b)
+    {
+        if (hist_snap.past_rain_mm[static_cast<size_t>(b)].size() == hist_snap.npts)
+            out.past_rain_mm[b] = hist_snap.past_rain_mm[static_cast<size_t>(b)][pt];
+    }
+    out.valid = true;
     return true;
 }
 } // namespace dwd_icon

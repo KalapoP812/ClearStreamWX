@@ -27,6 +27,9 @@ void set_params(float scatter, float cell_blend, float grid_smooth);
 // Update sim UTC time (seconds since 1970) and whether 24h historical weather mode is active.
 void set_time(int64_t sim_utc_s, bool historical);
 
+// Monotonically incremented whenever active forecast snapshots change.
+uint64_t data_version();
+
 // Fill the 21x21 0.25-deg bilinear grid table (noaa_gfs::kGridTableBytes) around (lat_deg, lon_deg),
 // interpolating smoothly between the two bracketing hourly forecast snapshots.
 bool fill_grid_table(double lat_deg, double lon_deg, uint8_t *out);

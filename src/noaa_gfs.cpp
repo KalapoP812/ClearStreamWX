@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -62,6 +63,7 @@ ULONGLONG g_failed_tick = 0;
 float g_scatter = 0.5f;
 float g_cell_blend = 0.75f;
 float g_grid_smooth = 0.0f;
+std::atomic<uint64_t> g_data_seq{0};
 LogFn g_log;
 GlobalData g_prev;
 GlobalData g_next;
@@ -762,6 +764,7 @@ void worker()
                     g_next = std::move(g_prefetch);
                 else
                     g_next = GlobalData{};
+                g_data_seq.fetch_add(1, std::memory_order_release);
             }
 
             need_prev = !(g_prev.ready && g_prev.cycle_utc_s == cycle_s && g_prev.fcst_hr == want_lo);
@@ -798,6 +801,7 @@ void worker()
                 g_next = std::move(snap);
             else
                 g_prefetch = std::move(snap);
+            g_data_seq.fetch_add(1, std::memory_order_release);
         }
         else
         {
@@ -884,6 +888,11 @@ void set_time(int64_t sim_utc_s, bool historical)
     }
     if (wake)
         g_cv.notify_one();
+}
+
+uint64_t data_version()
+{
+    return g_data_seq.load(std::memory_order_acquire);
 }
 
 bool fill_grid_table(double lat_deg, double lon_deg, uint8_t *out)
