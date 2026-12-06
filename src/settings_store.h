@@ -66,6 +66,11 @@ inline WeatherSettings load_settings_ini()
         const std::string val = trim(line.substr(eq + 1));
         if (key.empty() || val.empty())
             continue;
+        if (key == "simbrief_user")
+        {
+            s.simbrief_user = val.substr(0, 63);
+            continue;
+        }
         try
         {
             const float f = std::stof(val);
@@ -116,6 +121,7 @@ inline bool save_settings_ini(const WeatherSettings &s)
     out << "grid_smooth = " << s.grid_smooth << "\n";
     out << "cloud_structure = " << s.cloud_structure << "\n";
     out << "vert_bleed = " << s.vert_bleed << "\n";
+    out << "simbrief_user = " << s.simbrief_user << "\n";
     return out.good();
 }
 
@@ -187,6 +193,8 @@ public:
         view_->grid_smooth = s.grid_smooth;
         view_->cloud_structure = s.cloud_structure;
         view_->vert_bleed = s.vert_bleed;
+        std::memset(view_->simbrief_user, 0, sizeof(view_->simbrief_user));
+        std::snprintf(view_->simbrief_user, sizeof(view_->simbrief_user), "%s", s.simbrief_user.c_str());
         view_->settings_seq = seq_override ? seq_override : (view_->settings_seq + 1);
     }
 
@@ -206,11 +214,61 @@ public:
         s.grid_smooth = std::clamp(view_->grid_smooth, 0.0f, 1.0f);
         s.cloud_structure = std::clamp(view_->cloud_structure, 0.0f, 1.0f);
         s.vert_bleed = std::clamp(view_->vert_bleed, 0.0f, 1.0f);
+        char sb[64] = {};
+        std::memcpy(sb, view_->simbrief_user, 63);
+        s.simbrief_user = sb;
         return s;
     }
 
 private:
     HANDLE handle_ = nullptr;
     SharedState *view_ = nullptr;
+};
+
+template <typename T>
+class TypedIpcChannel
+{
+public:
+    ~TypedIpcChannel() { close(); }
+
+    bool open(const wchar_t *name, size_t bytes = sizeof(T))
+    {
+        if (view_)
+            return true;
+        handle_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, static_cast<DWORD>(bytes), name);
+        if (!handle_)
+            return false;
+        const bool existed = (GetLastError() == ERROR_ALREADY_EXISTS);
+        view_ = static_cast<T *>(MapViewOfFile(handle_, FILE_MAP_ALL_ACCESS, 0, 0, bytes));
+        if (!view_)
+        {
+            CloseHandle(handle_);
+            handle_ = nullptr;
+            return false;
+        }
+        if (!existed)
+            std::memset(view_, 0, bytes);
+        return true;
+    }
+
+    void close()
+    {
+        if (view_)
+        {
+            UnmapViewOfFile(view_);
+            view_ = nullptr;
+        }
+        if (handle_)
+        {
+            CloseHandle(handle_);
+            handle_ = nullptr;
+        }
+    }
+
+    T *ptr() const { return view_; }
+
+private:
+    HANDLE handle_ = nullptr;
+    T *view_ = nullptr;
 };
 } // namespace cswx

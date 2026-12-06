@@ -20,10 +20,15 @@ void set_active(bool active, bool use_eu, double lat_deg, double lon_deg);
 void set_params(float scatter, float cell_blend, float grid_smooth);
 void set_time(int64_t sim_utc_s, bool historical);
 uint64_t data_version();
+bool is_ready();
+bool is_fetching();
 
 // Fill the active ICON regular-lat-lon grid table (ICON-EU 65x65 at 0.0625 deg or ICON Global 45x45 at 0.125 deg)
 // centered around (lat_deg, lon_deg). Returns false if data is not ready yet.
-bool fill_grid_table(double lat_deg, double lon_deg, uint8_t *out);
+bool fill_grid_table(double lat_deg, double lon_deg, uint8_t *out, bool apply_smooth = true);
+
+// Sample unsmoothed vertical weather columns [31 slices + rain_mmh + snow_m] for up to count coordinates.
+bool sample_columns(const float *lats, const float *lons, size_t count, float *out_cols);
 
 struct SurfaceWeather
 {

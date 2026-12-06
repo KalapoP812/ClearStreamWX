@@ -62,13 +62,28 @@ set_target_properties(ClearStreamWX PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 
-add_executable(ClearStreamWXApp WIN32 src/app_main.cpp)
-target_include_directories(ClearStreamWXApp PRIVATE src)
-target_link_libraries(ClearStreamWXApp PRIVATE comctl32 shell32 ole32)
+add_executable(ClearStreamWXApp WIN32
+    src/app_main.cpp
+    src/map_wx.cpp
+    src/app.rc)
+target_include_directories(ClearStreamWXApp PRIVATE
+    src
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/webview2/build/native/include"
+    third_party/openjpeg-2.5.3/src/lib/openjp2
+    ${CMAKE_CURRENT_BINARY_DIR}/openjpeg/src/lib/openjp2)
+target_link_libraries(ClearStreamWXApp PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/webview2/build/native/x64/WebView2LoaderStatic.lib"
+    openjp2 bz2_static aec_static
+    comctl32 shell32 ole32 oleaut32 winhttp dwmapi shlwapi)
 target_compile_features(ClearStreamWXApp PRIVATE cxx_std_20)
-target_compile_definitions(ClearStreamWXApp PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+target_compile_definitions(ClearStreamWXApp PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE OPJ_STATIC)
 target_compile_options(ClearStreamWXApp PRIVATE /W4 /permissive- /utf-8)
 set_target_properties(ClearStreamWXApp PROPERTIES
     OUTPUT_NAME "ClearStreamWX"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+add_custom_command(TARGET ClearStreamWXApp POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/ui"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/ui" "${CMAKE_BINARY_DIR}/ui"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/third_party/maplibre/maplibre-gl.js" "${CMAKE_BINARY_DIR}/ui/maplibre-gl.js"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/third_party/maplibre/maplibre-gl.css" "${CMAKE_BINARY_DIR}/ui/maplibre-gl.css")

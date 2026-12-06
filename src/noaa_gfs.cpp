@@ -64,6 +64,8 @@ float g_scatter = 0.5f;
 float g_cell_blend = 0.75f;
 float g_grid_smooth = 0.0f;
 std::atomic<uint64_t> g_data_seq{0};
+std::atomic<bool> g_fetching_primary{false};
+std::atomic<bool> g_snap_ready{false};
 LogFn g_log;
 GlobalData g_prev;
 GlobalData g_next;
@@ -735,13 +737,18 @@ void worker()
             // Re-resolve cycle if none cached or target moved outside [cached_cycle, cached_cycle + 18h]
             if (cached_cycle == 0 || target_s < cached_cycle || target_s > cached_cycle + 18LL * 3600LL)
             {
+                g_fetching_primary.store(true, std::memory_order_relaxed);
                 lock.unlock();
                 const int64_t resolved = find_cycle_for(target_s);
                 lock.lock();
                 if (!g_running || !g_active)
+                {
+                    g_fetching_primary.store(false, std::memory_order_relaxed);
                     continue;
+                }
                 if (resolved == 0)
                 {
+                    g_fetching_primary.store(false, std::memory_order_relaxed);
                     emit_log("noaa-gfs: could not find a published GFS cycle on AWS S3");
                     g_cv.wait_for(lock, std::chrono::seconds(15));
                     continue;
@@ -764,6 +771,7 @@ void worker()
                     g_next = std::move(g_prefetch);
                 else
                     g_next = GlobalData{};
+                g_snap_ready.store(true, std::memory_order_release);
                 g_data_seq.fetch_add(1, std::memory_order_release);
             }
 
@@ -771,6 +779,15 @@ void worker()
             need_next = !(g_next.ready && g_next.cycle_utc_s == cycle_s && g_next.fcst_hr == want_hi);
             need_prefetch = !need_prev && !need_next && alpha >= 0.80 && want_pre <= 120 &&
                             !(g_prefetch.ready && g_prefetch.cycle_utc_s == cycle_s && g_prefetch.fcst_hr == want_pre);
+            if (!need_prev)
+            {
+                g_snap_ready.store(true, std::memory_order_release);
+                g_fetching_primary.store(false, std::memory_order_relaxed);
+            }
+            else
+            {
+                g_fetching_primary.store(true, std::memory_order_relaxed);
+            }
 
             auto recently_failed = [&](int hr) {
                 return g_failed_cycle_utc_s == cycle_s && g_failed_fcst_hr == hr &&
@@ -796,7 +813,11 @@ void worker()
         {
             const std::lock_guard lock(g_mutex);
             if (need_prev)
+            {
                 g_prev = std::move(snap);
+                g_snap_ready.store(true, std::memory_order_release);
+                g_fetching_primary.store(false, std::memory_order_relaxed);
+            }
             else if (need_next)
                 g_next = std::move(snap);
             else
@@ -895,7 +916,17 @@ uint64_t data_version()
     return g_data_seq.load(std::memory_order_acquire);
 }
 
-bool fill_grid_table(double lat_deg, double lon_deg, uint8_t *out)
+bool is_ready()
+{
+    return g_snap_ready.load(std::memory_order_acquire);
+}
+
+bool is_fetching()
+{
+    return g_fetching_primary.load(std::memory_order_relaxed);
+}
+
+bool fill_grid_table(double lat_deg, double lon_deg, uint8_t *out, bool apply_smooth)
 {
     std::memset(out, 0, kGridTableBytes);
     if (!std::isfinite(lat_deg) || !std::isfinite(lon_deg))
@@ -1012,7 +1043,97 @@ bool fill_grid_table(double lat_deg, double lon_deg, uint8_t *out)
             dst[kGridSlices + 1] = 0.0f;
         }
     }
-    cswx::smooth_grid_slices(out, kGridN, kGridSlices, kGridCellFloats, g_grid_smooth);
+    if (apply_smooth)
+        cswx::smooth_grid_slices(out, kGridN, kGridSlices, kGridCellFloats, g_grid_smooth);
+    return true;
+}
+
+bool sample_columns(const float *lats, const float *lons, size_t count, float *out_cols)
+{
+    if (!lats || !lons || !out_cols || count == 0)
+        return false;
+    const std::lock_guard lock(g_mutex);
+    if (!g_prev.ready)
+        return false;
+
+    const int64_t target_s = current_target_utc_s();
+    const bool have_pair = g_next.ready && g_next.cycle_utc_s == g_prev.cycle_utc_s &&
+                           g_next.fcst_hr == g_prev.fcst_hr + 1;
+    const double alpha = have_pair
+                             ? std::clamp(static_cast<double>(target_s - (g_prev.cycle_utc_s +
+                                                                          static_cast<int64_t>(g_prev.fcst_hr) * 3600LL)) /
+                                              3600.0,
+                                          0.0, 1.0)
+                             : 0.0;
+
+    for (size_t i = 0; i < count; ++i)
+    {
+        float *dst = out_cols + i * kGridCellFloats;
+        if (!std::isfinite(lats[i]) || !std::isfinite(lons[i]))
+        {
+            std::memset(dst, 0, sizeof(float) * kGridCellFloats);
+            continue;
+        }
+        const int lat_i = std::clamp(static_cast<int>(std::lround(lats[i] / kStepDeg)), -360, 360);
+        const int clon = static_cast<int>(std::lround(lons[i] / kStepDeg));
+        const int iy = std::clamp(lat_i + 360, 0, kLatN - 1);
+        int ix = clon % kLonN;
+        if (ix < 0)
+            ix += kLonN;
+        const size_t pt = static_cast<size_t>(iy) * kLonN + static_cast<size_t>(ix);
+
+        auto sample_tcdc = [&](int l) -> double {
+            const size_t idx = static_cast<size_t>(l) * kGridPts + pt;
+            const double a = static_cast<double>(g_prev.tcdc_pct[idx]);
+            if (!have_pair)
+                return a;
+            return a + alpha * (static_cast<double>(g_next.tcdc_pct[idx]) - a);
+        };
+        auto sample_hgt = [&](int l) -> float {
+            const size_t idx = static_cast<size_t>(l) * kGridPts + pt;
+            const float a = g_prev.hgt_m[idx];
+            if (!have_pair || !std::isfinite(a))
+                return a;
+            const float b = g_next.hgt_m[idx];
+            return std::isfinite(b) ? static_cast<float>(a + alpha * (b - a)) : a;
+        };
+
+        struct CloudLayer { float base_m; float top_m; float value; };
+        std::vector<CloudLayer> layers;
+        layers.reserve(kLevels);
+        for (int l = 0; l < kLevels; ++l)
+        {
+            const double c = cover_pct_to_c(sample_tcdc(l));
+            const float h_cur = sample_hgt(l);
+            if (!(c > 0.0) || !std::isfinite(h_cur))
+                continue;
+            const float h_prev = (l > 0) ? sample_hgt(l - 1) : NAN;
+            const float h_next = (l + 1 < kLevels) ? sample_hgt(l + 1) : NAN;
+            const double lo = std::isfinite(h_prev) ? 0.5 * (h_prev + h_cur) : std::max(0.0, h_cur - 250.0);
+            const double hi = std::isfinite(h_next) ? 0.5 * (h_cur + h_next) : (h_cur + 800.0);
+            if (hi > lo)
+                layers.push_back({ static_cast<float>(std::max(0.0, lo)), static_cast<float>(hi), static_cast<float>(c) });
+        }
+        for (int k = 0; k < kGridSlices; ++k)
+        {
+            float best = 0.0f;
+            for (const CloudLayer &lay : layers)
+            {
+                if (cswx::slice_covers(lay.base_m, lay.top_m, k))
+                    best = std::max(best, lay.value);
+            }
+            dst[k] = best;
+        }
+        float prate = 0.0f;
+        if (g_prev.has_prate && have_pair && g_next.has_prate)
+            prate = static_cast<float>(g_prev.prate_mmh[pt] + alpha * (g_next.prate_mmh[pt] - g_prev.prate_mmh[pt]));
+        else if (have_pair && g_next.has_prate)
+            prate = g_next.prate_mmh[pt];
+        else if (g_prev.has_prate)
+            prate = g_prev.prate_mmh[pt];
+        dst[kGridSlices] = prate;
+        dst[kGridSlices + 1] = 0.0f;
+    }
     return true;
 }
 } // namespace noaa_gfs

@@ -29,8 +29,13 @@ void set_time(int64_t sim_utc_s, bool historical);
 
 // Monotonically incremented whenever active forecast snapshots change.
 uint64_t data_version();
+bool is_ready();
+bool is_fetching();
 
 // Fill the 21x21 0.25-deg bilinear grid table (noaa_gfs::kGridTableBytes) around (lat_deg, lon_deg),
 // interpolating smoothly between the two bracketing hourly forecast snapshots.
-bool fill_grid_table(double lat_deg, double lon_deg, uint8_t *out);
+bool fill_grid_table(double lat_deg, double lon_deg, uint8_t *out, bool apply_smooth = true);
+
+// Sample unsmoothed vertical weather columns [31 slices + rain_mmh + 0.0f] for up to count coordinates.
+bool sample_columns(const float *lats, const float *lons, size_t count, float *out_cols);
 } // namespace noaa_gfs

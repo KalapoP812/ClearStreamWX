@@ -135,6 +135,8 @@ float g_scatter = 0.5f;
 float g_cell_blend = 0.75f;
 float g_grid_smooth = 0.0f;
 std::atomic<uint64_t> g_data_seq{0};
+std::atomic<bool> g_fetching_primary{false};
+std::atomic<bool> g_snap_ready{false};
 LogFn g_log;
 
 StaticGrid g_eu_static;
@@ -1259,7 +1261,10 @@ void worker()
                 break;
             active = g_active;
             if (!active)
+            {
+                g_fetching_primary.store(false, std::memory_order_relaxed);
                 continue;
+            }
 
             dom = desired_domain(g_use_eu, g_pos_lat, g_pos_lon);
             target_s = current_target_utc_s();
@@ -1273,6 +1278,7 @@ void worker()
                     g_prev = std::move(g_next);
                     g_next = g_prefetch.ready ? std::move(g_prefetch) : Snapshot{};
                     g_prefetch = Snapshot{};
+                    g_snap_ready.store(true, std::memory_order_release);
                     g_data_seq.fetch_add(1, std::memory_order_release);
                 }
             }
@@ -1290,6 +1296,8 @@ void worker()
                 else
                 {
                     have_prev = true;
+                    g_snap_ready.store(true, std::memory_order_release);
+                    g_fetching_primary.store(false, std::memory_order_relaxed);
                     const int nh = g_prev.fcst_hr + step_h;
                     if (nh <= 120 && (!g_next.ready || g_next.domain != dom || g_next.cycle_utc_s != g_prev.cycle_utc_s ||
                                       g_next.fcst_hr != nh))
@@ -1336,6 +1344,7 @@ void worker()
 
         if (need_prev)
         {
+            g_fetching_primary.store(true, std::memory_order_relaxed);
             std::string tag;
             int64_t cyc = 0;
             int hr = -1;
@@ -1353,6 +1362,8 @@ void worker()
                     g_prev = std::move(dl);
                     g_next = Snapshot{};
                     g_prefetch = Snapshot{};
+                    g_snap_ready.store(true, std::memory_order_release);
+                    g_fetching_primary.store(false, std::memory_order_relaxed);
                     g_data_seq.fetch_add(1, std::memory_order_release);
                 }
             }
@@ -1514,7 +1525,17 @@ uint64_t data_version()
     return g_data_seq.load(std::memory_order_acquire);
 }
 
-bool fill_grid_table(double lat_deg, double lon_deg, uint8_t *out)
+bool is_ready()
+{
+    return g_snap_ready.load(std::memory_order_acquire);
+}
+
+bool is_fetching()
+{
+    return g_fetching_primary.load(std::memory_order_relaxed);
+}
+
+bool fill_grid_table(double lat_deg, double lon_deg, uint8_t *out, bool apply_smooth)
 {
     std::memset(out, 0, kMaxGridTableBytes);
     if (!std::isfinite(lat_deg) || !std::isfinite(lon_deg))
@@ -1600,7 +1621,68 @@ bool fill_grid_table(double lat_deg, double lon_deg, uint8_t *out)
             dst[kGridSlices + 1] = std::max(0.0f, snow_m);
         }
     }
-    cswx::smooth_grid_slices(out, grid_n, kGridSlices, kGridCellFloats, g_grid_smooth);
+    if (apply_smooth)
+        cswx::smooth_grid_slices(out, grid_n, kGridSlices, kGridCellFloats, g_grid_smooth);
+    return true;
+}
+
+bool sample_columns(const float *lats, const float *lons, size_t count, float *out_cols)
+{
+    if (!lats || !lons || !out_cols || count == 0)
+        return false;
+    const std::lock_guard lock(g_mutex);
+    if (!g_prev.ready)
+        return false;
+    const Domain dom = g_prev.domain;
+    const StaticGrid &sg = (dom == Domain::Eu) ? g_eu_static : g_gl_static;
+    if (!sg.ready)
+        return false;
+
+    const int64_t target_s = current_target_utc_s();
+    const int step_h = (g_prev.fcst_hr >= 78) ? 3 : 1;
+    const bool have_pair = g_next.ready && g_next.domain == dom && g_next.cycle_utc_s == g_prev.cycle_utc_s &&
+                           g_next.fcst_hr == g_prev.fcst_hr + step_h;
+    const double span_s = static_cast<double>(step_h) * 3600.0;
+    const double alpha =
+        have_pair
+            ? std::clamp(static_cast<double>(target_s - (g_prev.cycle_utc_s + static_cast<int64_t>(g_prev.fcst_hr) * 3600LL)) /
+                             span_s,
+                         0.0, 1.0)
+            : 0.0;
+    const size_t npts = g_prev.npts;
+    for (size_t i = 0; i < count; ++i)
+    {
+        float *dst = out_cols + i * kGridCellFloats;
+        if (!std::isfinite(lats[i]) || !std::isfinite(lons[i]))
+        {
+            std::memset(dst, 0, sizeof(float) * kGridCellFloats);
+            continue;
+        }
+        const size_t pt = find_nearest_icosahedral(sg, lats[i], lons[i]);
+        for (int k = 0; k < kGridSlices; ++k)
+        {
+            const size_t idx = static_cast<size_t>(k) * npts + pt;
+            const double a = static_cast<double>(g_prev.clc_slice[idx]);
+            const double pct = have_pair ? (a + alpha * (static_cast<double>(g_next.clc_slice[idx]) - a)) : a;
+            dst[k] = static_cast<float>(cover_pct_to_c(pct));
+        }
+        float prate = 0.0f;
+        if (g_prev.has_prate && have_pair && g_next.has_prate)
+            prate = static_cast<float>(g_prev.prate_mmh[pt] + alpha * (g_next.prate_mmh[pt] - g_prev.prate_mmh[pt]));
+        else if (have_pair && g_next.has_prate)
+            prate = g_next.prate_mmh[pt];
+        else if (g_prev.has_prate)
+            prate = g_prev.prate_mmh[pt];
+        dst[kGridSlices] = prate;
+        float snow_m = 0.0f;
+        if (g_prev.has_snow && have_pair && g_next.has_snow)
+            snow_m = static_cast<float>(g_prev.snow_m[pt] + alpha * (g_next.snow_m[pt] - g_prev.snow_m[pt]));
+        else if (have_pair && g_next.has_snow)
+            snow_m = g_next.snow_m[pt];
+        else if (g_prev.has_snow)
+            snow_m = g_prev.snow_m[pt];
+        dst[kGridSlices + 1] = std::max(0.0f, snow_m);
+    }
     return true;
 }
 

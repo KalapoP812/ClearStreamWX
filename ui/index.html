@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ClearStream WX v0.2.0</title>
+  <link rel="icon" type="image/png" href="logo.png" />
+  <link rel="stylesheet" href="maplibre-gl.css" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <img class="brand-logo" src="logo.png" alt="ClearStream WX" />
+          <span class="brand-title">ClearStream <span class="brand-accent">WX</span></span>
+        </div>
+
+        <div class="status-group" id="statusGroup">
+          <span class="status-dot red" id="statusDot"></span>
+          <div class="status-text-wrap">
+            <div class="status-main" id="statusMain">DISCONNECTED</div>
+            <div class="status-sub" id="statusSub">Waiting for MSFS 2024...</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="telemetry-strip">
+          <div class="tele-item">
+            <span class="tele-label">ALT:</span>
+            <span class="tele-val" id="teleAlt">--</span>
+          </div>
+          <div class="tele-item">
+            <span class="tele-label">GS:</span>
+            <span class="tele-val" id="teleGs">--</span>
+          </div>
+          <div class="tele-item">
+            <span class="tele-label">HDG:</span>
+            <span class="tele-val" id="teleHdg">--</span>
+          </div>
+        </div>
+
+        <button class="btn-settings" id="btnOpenSettings" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+          <span>SETTINGS</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Workspace: Left Sidebar + Map -->
+    <div class="workspace">
+      <aside class="sidebar">
+        <!-- 1. Main Card: Dynamic Injection (Above Weather Layers) -->
+        <section class="panel-card injection-card" id="injectionCard">
+          <div class="card-title-row">
+            <span class="card-title">DYNAMIC INJECTION</span>
+            <span class="badge-pill" id="injBadge">STANDBY</span>
+          </div>
+          <label class="toggle-row main-toggle-row" for="chkDynamic">
+            <span class="row-left">
+              <svg class="row-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <circle cx="12" cy="12" r="9"></circle>
+                <circle cx="12" cy="12" r="3"></circle>
+              </svg>
+              <span class="row-label" id="dynLabel">Off</span>
+            </span>
+            <span class="switch">
+              <input type="checkbox" id="chkDynamic" />
+              <span class="slider"></span>
+            </span>
+          </label>
+          <div class="injection-sub" id="injWetSub">Ground wetness idle</div>
+        </section>
+
+        <!-- 2. Weather Layers + Cloud Band Filter -->
+        <section class="panel-card">
+          <div class="card-title">WEATHER LAYERS</div>
+
+          <label class="toggle-row" for="chkLayerPrecip">
+            <span class="row-left">
+              <svg class="row-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"></path>
+              </svg>
+              <span class="row-label">Precipitation</span>
+            </span>
+            <span class="switch">
+              <input type="checkbox" id="chkLayerPrecip" checked />
+              <span class="slider"></span>
+            </span>
+          </label>
+
+          <label class="toggle-row" for="chkLayerClouds">
+            <span class="row-left">
+              <svg class="row-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"></path>
+              </svg>
+              <span class="row-label">Clouds</span>
+            </span>
+            <span class="switch">
+              <input type="checkbox" id="chkLayerClouds" checked />
+              <span class="slider"></span>
+            </span>
+          </label>
+
+          <div class="cloud-filter-group" id="cloudFilterGroup" role="group" aria-label="Cloud altitude band">
+            <button type="button" class="band-btn active" data-band="total">Total</button>
+            <button type="button" class="band-btn" data-band="low">Low</button>
+            <button type="button" class="band-btn" data-band="med">Med</button>
+            <button type="button" class="band-btn" data-band="high">High</button>
+          </div>
+
+          <label class="toggle-row" for="chkLayerSnow">
+            <span class="row-left">
+              <svg class="row-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <path d="M12 2v20M4.93 4.93l14.14 14.14M19.07 4.93 4.93 19.07M2 12h20"></path>
+              </svg>
+              <span class="row-label">Snow Cover</span>
+            </span>
+            <span class="switch">
+              <input type="checkbox" id="chkLayerSnow" checked />
+              <span class="slider"></span>
+            </span>
+          </label>
+        </section>
+
+        <!-- 3. Source Provider -->
+        <section class="panel-card">
+          <div class="card-title">SOURCE PROVIDER</div>
+          <label class="radio-row" for="radGfs">
+            <input type="radio" name="provider" id="radGfs" value="0" />
+            <span class="radio-dot"></span>
+            <span class="radio-text">NOAA GFS <span class="muted">(0.25°)</span></span>
+          </label>
+          <label class="radio-row" for="radIcon">
+            <input type="radio" name="provider" id="radIcon" value="1" />
+            <span class="radio-dot"></span>
+            <span class="radio-text">DWD ICON <span class="muted" id="iconSub">(Global/EU)</span></span>
+          </label>
+        </section>
+
+        <!-- SimBrief Route Mini Card -->
+        <section class="panel-card simbrief-mini-card">
+          <div class="card-title-row">
+            <span class="card-title">SIMBRIEF OFP</span>
+            <button type="button" class="mini-action-btn" id="btnQuickSimbrief">Fetch</button>
+          </div>
+          <div class="sb-route-title" id="sbMiniRoute">No flight plan loaded</div>
+          <div class="sb-route-sub" id="sbMiniMeta">Set username in Settings</div>
+        </section>
+      </aside>
+
+      <!-- Map Area -->
+      <main class="map-container">
+        <div id="map"></div>
+
+        <!-- Floating Interactive Legend -->
+        <div class="legend-card">
+          <div class="legend-title">INTERACTIVE LEGEND</div>
+          <div class="legend-item" data-toggle="precip">
+            <span class="swatch swatch-precip"></span>
+            <span>Precipitation</span>
+          </div>
+          <div class="legend-item" data-toggle="clouds">
+            <span class="swatch swatch-clouds"></span>
+            <span id="legendCloudLabel">Clouds (Total)</span>
+          </div>
+          <div class="legend-item" data-toggle="snow">
+            <span class="swatch swatch-snow"></span>
+            <span>Snow Cover</span>
+          </div>
+          <div class="legend-scale-label">Snow Depth</div>
+          <div class="snow-ramp"></div>
+          <div class="snow-ticks">
+            <span>0</span><span>10</span><span>20</span><span>30</span><span>&gt;100 cm</span>
+          </div>
+        </div>
+
+        <!-- Map Quick Controls -->
+        <div class="map-actions">
+          <button type="button" class="map-btn" id="btnCenterPlane" title="Center on Aircraft">Center Plane</button>
+          <button type="button" class="map-btn" id="btnFitRoute" title="Fit SimBrief Route">Fit Route</button>
+        </div>
+      </main>
+    </div>
+
+    <!-- Bottom Vertical Atmospheric Cross-Section (No Terrain) -->
+    <section class="vertical-panel">
+      <div class="vertical-header">
+        <span class="vertical-title">VERTICAL WEATHER PROFILE</span>
+        <span class="vertical-meta" id="verticalMeta">Unsmoothed NWP Columns · Cloud Filter: Total</span>
+      </div>
+      <div class="vertical-canvas-wrap">
+        <canvas id="verticalCanvas"></canvas>
+        <div class="vertical-tooltip" id="verticalTooltip" hidden></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop" id="settingsModal" hidden>
+    <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="settingsHeading">
+      <div class="modal-header">
+        <div>
+          <h2 id="settingsHeading">ClearStream WX Settings</h2>
+          <p class="modal-sub">Live weather injection, surface physics &amp; SimBrief OFP link</p>
+        </div>
+        <button type="button" class="btn-close" id="btnCloseSettings" aria-label="Close settings">&times;</button>
+      </div>
+
+      <div class="modal-body">
+        <!-- SimBrief Section -->
+        <div class="settings-section">
+          <div class="section-heading">SimBrief Integration</div>
+          <div class="sb-form-row">
+            <input type="text" id="inpSimbriefUser" class="text-input" placeholder="SimBrief Username or Pilot ID" />
+            <button type="button" class="btn-primary" id="btnFetchSimbrief">Fetch OFP</button>
+            <button type="button" class="btn-secondary" id="btnClearSimbrief">Clear</button>
+          </div>
+          <div class="sb-status-box" id="sbSettingsStatus">No flight plan fetched yet.</div>
+        </div>
+
+        <!-- Provider & Historical Options -->
+        <div class="settings-section">
+          <div class="section-heading">Model &amp; Surface Options</div>
+          <div class="check-grid">
+            <label class="check-item" for="chkIconEu">
+              <input type="checkbox" id="chkIconEu" />
+              <span>Use ICON-EU (0.0625°) in Europe</span>
+            </label>
+            <label class="check-item" for="chkSnow">
+              <input type="checkbox" id="chkSnow" />
+              <span>ICON Snow Cover Injection (H_SNOW)</span>
+            </label>
+            <label class="check-item" for="chkWetness">
+              <input type="checkbox" id="chkWetness" />
+              <span>Persistent Ground Wetness &amp; Drying</span>
+            </label>
+            <label class="check-item" for="chkHistorical">
+              <input type="checkbox" id="chkHistorical" />
+              <span>24h Historical Weather (Follow Sim UTC)</span>
+            </label>
+          </div>
+          <div class="utc-readout" id="utcReadout">Sim UTC: --</div>
+        </div>
+
+        <!-- Cloud Structure Sliders -->
+        <div class="settings-section">
+          <div class="section-heading">Cloud Structure Tuning (MSFS Injection)</div>
+          <div class="slider-list">
+            <div class="slider-row">
+              <label for="sldScatter">Cloud Scatter</label>
+              <input type="range" id="sldScatter" min="0" max="100" value="100" />
+              <span class="slider-val" id="valScatter">100%</span>
+            </div>
+            <div class="slider-row">
+              <label for="sldBlend">Cell Blending</label>
+              <input type="range" id="sldBlend" min="0" max="100" value="75" />
+              <span class="slider-val" id="valBlend">75%</span>
+            </div>
+            <div class="slider-row">
+              <label for="sldSmooth">Grid Smoothing</label>
+              <input type="range" id="sldSmooth" min="0" max="100" value="30" />
+              <span class="slider-val" id="valSmooth">30%</span>
+            </div>
+            <div class="slider-row">
+              <label for="sldStruct">Cloud Structure</label>
+              <input type="range" id="sldStruct" min="0" max="100" value="100" />
+              <span class="slider-val" id="valStruct">100%</span>
+            </div>
+            <div class="slider-row">
+              <label for="sldBleed">Vertical Bleed</label>
+              <input type="range" id="sldBleed" min="0" max="100" value="0" />
+              <span class="slider-val" id="valBleed">0%</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" class="btn-secondary" id="btnOpenLogs">Open Logs &amp; Config Folder</button>
+        <span class="version-tag">ClearStream WX v0.2.0</span>
+      </div>
+    </div>
+  </div>
+
+  <script src="maplibre-gl.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

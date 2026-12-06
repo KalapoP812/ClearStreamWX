@@ -16,8 +16,11 @@ constexpr uint32_t kGridMagic = 0x52474D4Fu;
 constexpr size_t kMaxGridTableBytes = 64 + static_cast<size_t>(kMaxGridN) * kMaxGridN * kGridCellFloats * sizeof(float);
 
 constexpr wchar_t kIpcMappingName[] = L"Local\\ClearStreamWX_IPC_v1";
+constexpr wchar_t kGridIpcMappingName[] = L"Local\\ClearStreamWX_Grid_v1";
+constexpr wchar_t kRouteIpcMappingName[] = L"Local\\ClearStreamWX_Route_v1";
 constexpr uint32_t kIpcMagic = 0x58575343u;  // 'CSWX'
-constexpr uint32_t kIpcVersion = 7;
+constexpr uint32_t kIpcVersion = 8;
+constexpr uint32_t kMaxRouteSamples = 160;
 
 enum class Provider : uint32_t
 {
@@ -38,6 +41,7 @@ struct WeatherSettings
     float grid_smooth = 0.30f;
     float cloud_structure = 1.0f;
     float vert_bleed = 0.0f;
+    std::string simbrief_user;
 };
 
 // Shared memory layout between ClearStreamWX.addon64 and ClearStreamWX.exe.
@@ -57,16 +61,41 @@ struct SharedState
     float grid_smooth;
     float cloud_structure;
     float vert_bleed;
+    char simbrief_user[64];
 
     // Telemetry updated by ClearStreamWX.addon64 for the UI & live map
     uint32_t sim_connected;
     uint32_t session_active;
     uint32_t hook_active;
+    uint32_t data_fetching;
+    uint32_t data_ready;
     uint32_t active_grid_n;
     double plane_lat;
     double plane_lon;
+    double plane_alt_ft;
+    double plane_gs_kt;
+    double plane_hdg_deg;
     int64_t sim_utc_s;
+    float water_mm;
+    float shader_wetness;
+    uint64_t ui_heartbeat_ms;
+    uint64_t grid_seq;
     char status_text[128];
+};
+
+// Shared memory for querying unsmoothed NWP vertical columns along a route or heading.
+struct SharedRouteProfile
+{
+    uint32_t magic;
+    uint32_t version;
+    uint32_t req_seq;
+    uint32_t resp_seq;
+    uint32_t count;
+    uint32_t valid;
+    float lats[kMaxRouteSamples];
+    float lons[kMaxRouteSamples];
+    // Flattened [i * kGridCellFloats + s] where s=0..30 clouds (0..1), 31=rain_mmh, 32=snow_m
+    float cols[kMaxRouteSamples * kGridCellFloats];
 };
 
 // Parabolic cloud-slice height bounds matching MSFS's 31 cloud volume slices (0..15,015.625 m MSL).

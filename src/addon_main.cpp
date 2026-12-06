@@ -83,9 +83,13 @@ void log_msg(const char *fmt, ...)
 }
 
 cswx::IpcChannel g_ipc;
+cswx::TypedIpcChannel<uint8_t> g_grid_ipc;
+cswx::TypedIpcChannel<cswx::SharedRouteProfile> g_route_ipc;
 std::mutex g_state_mutex;
 cswx::WeatherSettings g_settings;
 uint32_t g_last_seq = 0;
+std::atomic<uint64_t> g_ipc_grid_seq{0};
+std::atomic<bool> g_ui_connected{false};
 
 std::atomic<bool> g_sim_connected{false};
 std::atomic<bool> g_session_active{false};
@@ -104,6 +108,10 @@ std::atomic<bool> g_tracking_cb{false};
 std::atomic<int> g_sim_cam_state{0};
 std::atomic<double> g_plane_lat{NAN};
 std::atomic<double> g_plane_lon{NAN};
+std::atomic<double> g_plane_alt_ft{NAN};
+std::atomic<double> g_plane_gs_kt{NAN};
+std::atomic<double> g_plane_hdg_deg{NAN};
+std::atomic<float> g_wet_water_mm{0.0f};
 std::atomic<int64_t> g_sim_utc_s{-1};
 std::atomic<uint32_t> g_active_grid_n{0};
 
@@ -158,10 +166,21 @@ void sync_ipc()
         st->sim_connected = g_sim_connected.load(std::memory_order_relaxed) ? 1u : 0u;
         st->session_active = g_session_active.load(std::memory_order_relaxed) ? 1u : 0u;
         st->hook_active = g_hook_active.load(std::memory_order_relaxed) ? 1u : 0u;
+        const bool is_icon = (g_settings.provider == cswx::Provider::DwdIcon);
+        st->data_ready = (is_icon ? dwd_icon::is_ready() : noaa_gfs::is_ready()) ? 1u : 0u;
+        st->data_fetching = (is_icon ? dwd_icon::is_fetching() : noaa_gfs::is_fetching()) ? 1u : 0u;
         st->active_grid_n = g_active_grid_n.load(std::memory_order_relaxed);
         st->plane_lat = g_plane_lat.load(std::memory_order_relaxed);
         st->plane_lon = g_plane_lon.load(std::memory_order_relaxed);
+        st->plane_alt_ft = g_plane_alt_ft.load(std::memory_order_relaxed);
+        st->plane_gs_kt = g_plane_gs_kt.load(std::memory_order_relaxed);
+        st->plane_hdg_deg = g_plane_hdg_deg.load(std::memory_order_relaxed);
         st->sim_utc_s = g_sim_utc_s.load(std::memory_order_relaxed);
+        st->water_mm = g_wet_water_mm.load(std::memory_order_relaxed);
+        st->shader_wetness = std::bit_cast<float>(g_wet_target_bits.load(std::memory_order_relaxed));
+        st->grid_seq = g_ipc_grid_seq.load(std::memory_order_acquire);
+        const ULONGLONG hb = st->ui_heartbeat_ms;
+        g_ui_connected.store(hb != 0 && (GetTickCount64() - hb) < 5000ULL, std::memory_order_relaxed);
         std::snprintf(st->status_text, sizeof(st->status_text), "%s", g_provider_status.c_str());
     }
     if (changed)
@@ -182,6 +201,9 @@ struct SimTelemetry
 {
     double lat_deg;
     double lon_deg;
+    double alt_ft;
+    double gs_kt;
+    double hdg_deg;
     double zulu_sec;
     double zulu_day;
     double zulu_month;
@@ -286,6 +308,12 @@ void CALLBACK sim_dispatch_cb(SIMCONNECT_RECV *pData, DWORD, void *)
                 g_plane_lat.store(t->lat_deg, std::memory_order_relaxed);
                 g_plane_lon.store(t->lon_deg, std::memory_order_relaxed);
             }
+            if (std::isfinite(t->alt_ft))
+                g_plane_alt_ft.store(t->alt_ft, std::memory_order_relaxed);
+            if (std::isfinite(t->gs_kt))
+                g_plane_gs_kt.store(t->gs_kt, std::memory_order_relaxed);
+            if (std::isfinite(t->hdg_deg))
+                g_plane_hdg_deg.store(t->hdg_deg, std::memory_order_relaxed);
             const int64_t utc = sim_time_to_utc(*t);
             if (utc >= 0)
                 g_sim_utc_s.store(utc, std::memory_order_relaxed);
@@ -360,6 +388,9 @@ void sim_worker()
 
         SimConnect_AddToDataDefinition(hSim, 1, "PLANE LATITUDE", "degrees");
         SimConnect_AddToDataDefinition(hSim, 1, "PLANE LONGITUDE", "degrees");
+        SimConnect_AddToDataDefinition(hSim, 1, "INDICATED ALTITUDE", "feet");
+        SimConnect_AddToDataDefinition(hSim, 1, "GROUND VELOCITY", "knots");
+        SimConnect_AddToDataDefinition(hSim, 1, "PLANE HEADING DEGREES TRUE", "degrees");
         SimConnect_AddToDataDefinition(hSim, 1, "ZULU TIME", "seconds");
         SimConnect_AddToDataDefinition(hSim, 1, "ZULU DAY OF MONTH", "number");
         SimConnect_AddToDataDefinition(hSim, 1, "ZULU MONTH OF YEAR", "number");
@@ -388,8 +419,10 @@ void sim_worker()
             const double use_lon = std::isfinite(cb_lon) ? cb_lon : sim_lon;
             const int64_t utc = g_sim_utc_s.load(std::memory_order_relaxed);
 
-            const bool use_gfs = session_on && s.dynamic_clouds && (s.provider == cswx::Provider::NoaaGfs);
-            const bool use_icon = session_on && s.dynamic_clouds && (s.provider == cswx::Provider::DwdIcon);
+            const bool ui_on = g_ui_connected.load(std::memory_order_relaxed);
+            const bool need_wx = session_on && (s.dynamic_clouds || ui_on);
+            const bool use_gfs = need_wx && (s.provider == cswx::Provider::NoaaGfs);
+            const bool use_icon = need_wx && (s.provider == cswx::Provider::DwdIcon);
 
             static bool prev_init = false;
             static bool prev_gfs = false, prev_icon = false, prev_eu = false, prev_hist = false;
@@ -495,6 +528,7 @@ void sim_worker()
                     const double wall_s = static_cast<double>(GetTickCount64()) * 0.001;
                     const int64_t eff_utc = (utc > 0) ? utc : static_cast<int64_t>(std::time(nullptr));
                     const cswx::WetnessOutput wo = g_wet_tracker.update(use_lat, use_lon, eff_utc, wall_s, din);
+                    g_wet_water_mm.store(wo.water_mm, std::memory_order_relaxed);
                     g_wet_target_bits.store(std::bit_cast<uint32_t>(wo.shader_wetness), std::memory_order_release);
                     g_wet_override_active.store(true, std::memory_order_release);
 
@@ -597,20 +631,29 @@ std::unordered_map<uint64_t, bool> g_gbuffer_psos;
 std::atomic<bool> g_has_gbuffer_pso{false};
 std::atomic<uint64_t> g_fast_gbuffer_pso{0};
 std::atomic<uint64_t> g_gbuffer_pso_gen{1};
-std::atomic<uint64_t> g_wet_frame_gen{1};
 std::atomic<uint64_t> g_cb_4864_epoch{1};
 std::atomic<uint64_t> g_wet_cb1_expected_size{0};
+std::atomic<uint64_t> g_wet_param_mask{0};
+std::atomic<uint64_t> g_wet_scan_until_ms{0};
 uint32_t g_wet_cb_param = UINT32_MAX;
-uint32_t g_wet_cb_slot = UINT32_MAX;
+uint32_t g_wet_cb_slot = 1u;
 CbBinding g_wet_last_cb1{};
 bool g_wet_cb1_needs_barrier = false;
 std::atomic<bool> g_wet_logged_patch{false};
+std::atomic<bool> g_wet_logged_nonzero{false};
 bool g_wet_logged_first_pso = false;
 reshade::api::resource g_wet_upload_buf = {0};
 thread_local std::unordered_map<uint64_t, std::unordered_map<uint32_t, BoundSlot>> tl_gfx_tables;
 thread_local uint64_t tl_wet_gbuffer_cmd = 0;
-thread_local uint64_t tl_wet_tbl_cmd = 0;
-thread_local reshade::api::descriptor_table tl_wet_tbl = {0};
+
+struct WetUploadTarget
+{
+    uint64_t buf = 0;
+    uint64_t offset = 0;
+};
+std::mutex g_wet_exec_mutex;
+reshade::api::device *g_wet_exec_dev = nullptr;
+std::unordered_map<uint64_t, std::vector<WetUploadTarget>> g_cmd_wet_uploads;
 
 struct TrackedCbBuf
 {
@@ -741,7 +784,7 @@ thread_local std::array<TlCmdTable, 4> tl_cmd_cb{};
 thread_local uint32_t tl_cmd_cb_next = 0;
 
 std::mutex g_cb_mutex;
-constexpr size_t kMaxFastCbHeaps = 64;
+constexpr size_t kMaxFastCbHeaps = 512;
 std::array<std::atomic<uint64_t>, kMaxFastCbHeaps> g_cb_heaps{};
 std::atomic<uint32_t> g_cb_heap_count{0};
 std::unordered_map<uint64_t, CbHeapTable> g_cb_heap_slots;
@@ -843,11 +886,19 @@ bool is_cb_descriptor(reshade::api::descriptor_type t)
 
 bool is_known_cb_heap(uint64_t heap)
 {
-    const uint32_t n = std::min<uint32_t>(g_cb_heap_count.load(std::memory_order_acquire), kMaxFastCbHeaps);
+    if (heap == 0)
+        return false;
+    const uint32_t raw_n = g_cb_heap_count.load(std::memory_order_acquire);
+    const uint32_t n = std::min<uint32_t>(raw_n, kMaxFastCbHeaps);
     for (uint32_t i = 0; i < n; ++i)
     {
         if (g_cb_heaps[i].load(std::memory_order_relaxed) == heap)
             return true;
+    }
+    if (raw_n >= kMaxFastCbHeaps)
+    {
+        const std::lock_guard lock(g_cb_mutex);
+        return g_cb_heap_slots.find(heap) != g_cb_heap_slots.end();
     }
     return false;
 }
@@ -866,6 +917,10 @@ void register_cb_heap_locked(uint64_t heap)
     {
         g_cb_heaps[n].store(heap, std::memory_order_relaxed);
         g_cb_heap_count.store(n + 1, std::memory_order_release);
+    }
+    else
+    {
+        g_cb_heap_count.store(kMaxFastCbHeaps + 1, std::memory_order_release);
     }
 }
 
@@ -1028,7 +1083,6 @@ void on_init_pipeline(reshade::api::device *, reshade::api::pipeline_layout, uin
 {
     static constexpr char kCloudMarker[] = "ch_cloudDensity";
     static constexpr char kSnowMarker[] = "ch_snowIceBlend";
-    static constexpr char kGbufMarker[] = "ph_base_gbuffer";
     for (uint32_t i = 0; i < count; ++i)
     {
         if (!subobjects[i].data)
@@ -1064,11 +1118,21 @@ void on_init_pipeline(reshade::api::device *, reshade::api::pipeline_layout, uin
         else if (subobjects[i].type == reshade::api::pipeline_subobject_type::pixel_shader)
         {
             const auto *sd = static_cast<const reshade::api::shader_desc *>(subobjects[i].data);
-            if (!sd->code || sd->code_size < sizeof(kGbufMarker) - 1)
+            if (!sd->code || sd->code_size < 8)
                 continue;
             const auto *beg = static_cast<const char *>(sd->code);
             const auto *end = beg + sd->code_size;
-            if (std::search(beg, end, kGbufMarker, kGbufMarker + sizeof(kGbufMarker) - 1) != end)
+            auto has_marker = [&](const char *m, size_t mlen) {
+                return sd->code_size >= mlen && std::search(beg, end, m, m + mlen) != end;
+            };
+            static constexpr char kM1[] = "ph_base_gbuffer";
+            static constexpr char kM2[] = "ph_terrain";
+            static constexpr char kM3[] = "ps_deferredRendering";
+            static constexpr char kM4[] = "ph_bing_grass_gbuffer";
+            static constexpr char kM5[] = "ph_billboard_trees_gbuffer";
+            if (has_marker(kM1, sizeof(kM1) - 1) || has_marker(kM2, sizeof(kM2) - 1) ||
+                has_marker(kM3, sizeof(kM3) - 1) || has_marker(kM4, sizeof(kM4) - 1) ||
+                has_marker(kM5, sizeof(kM5) - 1))
             {
                 const std::lock_guard lock(g_pso_mutex);
                 g_gbuffer_psos[pso.handle] = true;
@@ -1079,7 +1143,7 @@ void on_init_pipeline(reshade::api::device *, reshade::api::pipeline_layout, uin
                 if (!g_wet_logged_first_pso)
                 {
                     g_wet_logged_first_pso = true;
-                    log_msg("discovered ph_base_gbuffer pixel PSO (0x%llx, %zu bytes)",
+                    log_msg("discovered surface/deferred pixel PSO (0x%llx, %zu bytes)",
                             static_cast<unsigned long long>(pso.handle), sd->code_size);
                 }
             }
@@ -1184,6 +1248,8 @@ void on_destroy_device(reshade::api::device *dev)
         g_snow_cb1_expected_size.store(0, std::memory_order_relaxed);
         g_snow_cb2_expected_size.store(0, std::memory_order_relaxed);
         g_wet_cb1_expected_size.store(0, std::memory_order_relaxed);
+        g_wet_param_mask.store(0, std::memory_order_relaxed);
+        g_wet_scan_until_ms.store(0, std::memory_order_relaxed);
         g_snow_cb_param = UINT32_MAX;
         g_snow_cb1_slot = UINT32_MAX;
         g_snow_cb2_slot = UINT32_MAX;
@@ -1192,11 +1258,17 @@ void on_destroy_device(reshade::api::device *dev)
         g_snow_cb1_needs_barrier = false;
         g_snow_cb2_needs_barrier = false;
         g_wet_cb_param = UINT32_MAX;
-        g_wet_cb_slot = UINT32_MAX;
+        g_wet_cb_slot = 1u;
         g_wet_last_cb1 = {};
         g_wet_cb1_needs_barrier = false;
         g_wet_logged_patch.store(false, std::memory_order_relaxed);
+        g_wet_logged_nonzero.store(false, std::memory_order_relaxed);
         g_wet_logged_first_pso = false;
+        {
+            const std::lock_guard wlock(g_wet_exec_mutex);
+            g_wet_exec_dev = nullptr;
+            g_cmd_wet_uploads.clear();
+        }
         g_last_cb1 = {};
         g_last_cb2 = {};
         g_cb1_needs_barrier = false;
@@ -1399,6 +1471,14 @@ void on_destroy_resource(reshade::api::device *dev, reshade::api::resource res)
             g_cb_buf_gen.fetch_add(1, std::memory_order_release);
             if (g_cb_buf_info.empty())
                 g_has_cb_buf_info.store(false, std::memory_order_relaxed);
+            {
+                const std::lock_guard wlock(g_wet_exec_mutex);
+                for (auto &[cname, vec] : g_cmd_wet_uploads)
+                {
+                    (void)cname;
+                    std::erase_if(vec, [&](const WetUploadTarget &t) { return t.buf == res.handle; });
+                }
+            }
         }
     }
 }
@@ -1890,8 +1970,9 @@ void capture_gbuffer_cb1(reshade::api::command_list *cmd, uint64_t cmd_native)
     if (cit == tl_gfx_tables.end() || cit->second.empty())
         return;
 
+    uint64_t param_mask = 0;
     uint32_t found_param = UINT32_MAX;
-    uint32_t found_slot = UINT32_MAX;
+    uint32_t found_slot = 1u;
     CbBinding found_cb{};
     {
         const std::lock_guard cblock(g_cb_mutex);
@@ -1905,10 +1986,13 @@ void capture_gbuffer_cb1(reshade::api::command_list *cmd, uint64_t cmd_native)
             CbBinding b1{};
             if (hit->second.get(slot.offset + 1u, b1) && b1.buf != 0 && b1.size >= 4608 && b1.size <= 5120)
             {
-                found_param = param;
-                found_slot = 1u;
-                found_cb = b1;
-                break;
+                if (param < 64u)
+                    param_mask |= (1ULL << param);
+                if (found_param == UINT32_MAX)
+                {
+                    found_param = param;
+                    found_cb = b1;
+                }
             }
         }
     }
@@ -1947,43 +2031,79 @@ void capture_gbuffer_cb1(reshade::api::command_list *cmd, uint64_t cmd_native)
         g_wet_cb1_needs_barrier = needs_barrier;
         if (found_cb.size != 0 && found_cb.size != UINT64_MAX)
             g_wet_cb1_expected_size.store(found_cb.size, std::memory_order_relaxed);
+        g_wet_param_mask.fetch_or(param_mask, std::memory_order_release);
+        g_wet_scan_until_ms.store(GetTickCount64() + 15000ULL, std::memory_order_relaxed);
+        {
+            const std::lock_guard wlock(g_wet_exec_mutex);
+            g_wet_exec_dev = dev;
+        }
         g_wet_capture_done.store(true, std::memory_order_release);
     }
     update_tracking_cb();
     tl_gfx_tables.clear();
     tl_wet_pending_cmd = 0;
-    log_msg("captured ph_base_gbuffer GlobalCB cleanly: param=%u slot=%u buf=0x%llx off=%llu size=%llu heap=%s",
-            found_param, found_slot, static_cast<unsigned long long>(found_cb.buf),
-            static_cast<unsigned long long>(found_cb.offset), static_cast<unsigned long long>(found_cb.size),
-            needs_barrier ? "default" : "upload");
+    log_msg("captured graphics GlobalCB cleanly: param=%u mask=0x%llx slot=%u buf=0x%llx off=%llu size=%llu heap=%s",
+            found_param, static_cast<unsigned long long>(param_mask), found_slot,
+            static_cast<unsigned long long>(found_cb.buf), static_cast<unsigned long long>(found_cb.offset),
+            static_cast<unsigned long long>(found_cb.size), needs_barrier ? "default" : "upload");
 }
 
-void patch_wetness_table(reshade::api::command_list *cmd, reshade::api::descriptor_table tbl)
+void write_wetness_to_upload_cb(reshade::api::device *dev, uint64_t buf_handle, uint64_t buf_offset, float target_wet,
+                                uint64_t param_mask)
+{
+    constexpr uint64_t kWetByteOffset = 26ULL * 16ULL + 12ULL;  // cb1[26].w
+    const bool first_log = !g_wet_logged_patch.load(std::memory_order_relaxed);
+    const bool want_nz_log = (target_wet > 0.01f) && !g_wet_logged_nonzero.load(std::memory_order_relaxed);
+    const auto access = (first_log || want_nz_log) ? reshade::api::map_access::read_write
+                                                   : reshade::api::map_access::write_only;
+    void *p_raw = nullptr;
+    if (dev->map_buffer_region({ buf_handle }, 0, UINT64_MAX, access, &p_raw) && p_raw)
+    {
+        uint8_t *dst = static_cast<uint8_t *>(p_raw) + buf_offset + kWetByteOffset;
+        float stock_wet = 0.0f;
+        if (first_log || want_nz_log)
+            std::memcpy(&stock_wet, dst, 4);
+        std::memcpy(dst, &target_wet, 4);
+        dev->unmap_buffer_region({ buf_handle });
+        if (first_log && !g_wet_logged_patch.exchange(true, std::memory_order_relaxed))
+        {
+            log_msg("ground wetness CB patch active (upload): stock cb1[26].w=%.3f -> ClearStream=%.3f params=0x%llx",
+                    stock_wet, target_wet, static_cast<unsigned long long>(param_mask));
+        }
+        if (want_nz_log && !g_wet_logged_nonzero.exchange(true, std::memory_order_relaxed))
+        {
+            log_msg("ground wetness CB patch >0 active: stock cb1[26].w=%.3f -> ClearStream=%.3f params=0x%llx",
+                    stock_wet, target_wet, static_cast<unsigned long long>(param_mask));
+        }
+    }
+}
+
+void patch_wetness_table(reshade::api::command_list *cmd, uint32_t param, reshade::api::descriptor_table tbl)
 {
     reshade::api::device *dev = cmd->get_device();
     reshade::api::descriptor_heap heap = {0};
     uint32_t off = 0;
     dev->get_descriptor_heap_offset(tbl, 0, 0, &heap, &off);
-    if (heap.handle == 0)
+    if (heap.handle == 0 || !is_known_cb_heap(heap.handle))
         return;
 
+    const uint64_t cmd_native = cmd->get_native();
     const uint64_t epoch = g_cb_4864_epoch.load(std::memory_order_acquire);
-    const uint64_t fgen = g_wet_frame_gen.load(std::memory_order_relaxed);
     const uint32_t target_bits = g_wet_target_bits.load(std::memory_order_acquire);
 
     struct WetSlotCache
     {
+        uint64_t cmd = 0;
         uint64_t heap = 0;
         uint32_t off = 0;
         uint64_t epoch = 0;
-        uint64_t fgen = 0;
         uint32_t bits = 0;
     };
-    thread_local std::array<WetSlotCache, 4> tl_slot_cache{};
+    thread_local std::array<WetSlotCache, 16> tl_slot_cache{};
     thread_local uint32_t tl_slot_next = 0;
     for (const auto &e : tl_slot_cache)
     {
-        if (e.heap == heap.handle && e.off == off && e.epoch == epoch && e.fgen == fgen && e.bits == target_bits)
+        if (e.cmd == cmd_native && e.heap == heap.handle && e.off == off && e.epoch == epoch && e.bits == target_bits)
             return;
     }
 
@@ -2007,45 +2127,57 @@ void patch_wetness_table(reshade::api::command_list *cmd, reshade::api::descript
     if (!buf_info.is_upload && !buf_info.is_default)
         return;
 
-    tl_slot_cache[tl_slot_next++ & 3u] = { heap.handle, off, epoch, fgen, target_bits };
+    if (param < 64u)
+    {
+        const uint64_t bit = 1ULL << param;
+        if ((g_wet_param_mask.load(std::memory_order_relaxed) & bit) == 0)
+        {
+            const uint64_t prev = g_wet_param_mask.fetch_or(bit, std::memory_order_release);
+            if ((prev & bit) == 0)
+            {
+                log_msg("discovered graphics GlobalCB root param=%u (mask=0x%llx, heap=%s)", param,
+                        static_cast<unsigned long long>(prev | bit), buf_info.is_default ? "default" : "upload");
+            }
+        }
+    }
+
+    tl_slot_cache[tl_slot_next++ & 15u] = { cmd_native, heap.handle, off, epoch, target_bits };
 
     struct WetBufCache
     {
+        uint64_t cmd = 0;
         uint64_t buf = 0;
         uint64_t off = 0;
-        uint64_t fgen = 0;
         uint32_t bits = 0;
     };
-    thread_local std::array<WetBufCache, 4> tl_buf_cache{};
+    thread_local std::array<WetBufCache, 16> tl_buf_cache{};
     thread_local uint32_t tl_buf_next = 0;
     for (const auto &e : tl_buf_cache)
     {
-        if (e.buf == cb.buf && e.off == cb.offset && e.fgen == fgen && e.bits == target_bits)
+        if (e.cmd == cmd_native && e.buf == cb.buf && e.off == cb.offset && e.bits == target_bits)
             return;
     }
-    tl_buf_cache[tl_buf_next++ & 3u] = { cb.buf, cb.offset, fgen, target_bits };
+    tl_buf_cache[tl_buf_next++ & 15u] = { cmd_native, cb.buf, cb.offset, target_bits };
 
     const float target_wet = std::bit_cast<float>(target_bits);
+    const uint64_t mask = g_wet_param_mask.load(std::memory_order_relaxed);
 
     if (buf_info.is_upload)
     {
-        const bool first_log = !g_wet_logged_patch.load(std::memory_order_relaxed);
-        const auto access = first_log ? reshade::api::map_access::read_write : reshade::api::map_access::write_only;
-        void *p_raw = nullptr;
-        if (dev->map_buffer_region({ cb.buf }, 0, UINT64_MAX, access, &p_raw) && p_raw)
+        write_wetness_to_upload_cb(dev, cb.buf, cb.offset, target_wet, mask);
+        const std::lock_guard wlock(g_wet_exec_mutex);
+        auto &vec = g_cmd_wet_uploads[cmd_native];
+        bool seen = false;
+        for (const auto &t : vec)
         {
-            uint8_t *dst = static_cast<uint8_t *>(p_raw) + cb.offset + kWetByteOffset;
-            float stock_wet = 0.0f;
-            if (first_log)
-                std::memcpy(&stock_wet, dst, 4);
-            std::memcpy(dst, &target_wet, 4);
-            dev->unmap_buffer_region({ cb.buf });
-            if (first_log && !g_wet_logged_patch.exchange(true, std::memory_order_relaxed))
+            if (t.buf == cb.buf && t.offset == cb.offset)
             {
-                log_msg("ground wetness CB patch active (upload): stock cb1[26].w=%.3f -> ClearStream=%.3f",
-                        stock_wet, target_wet);
+                seen = true;
+                break;
             }
         }
+        if (!seen && vec.size() < 64u)
+            vec.push_back({ cb.buf, cb.offset });
     }
     else if (buf_info.is_default && g_wet_upload_buf.handle != 0)
     {
@@ -2061,8 +2193,8 @@ void patch_wetness_table(reshade::api::command_list *cmd, reshade::api::descript
                          reshade::api::resource_usage::constant_buffer);
             if (!g_wet_logged_patch.exchange(true, std::memory_order_relaxed))
             {
-                log_msg("ground wetness CB patch active (copy_buffer fallback): ClearStream cb1[26].w=%.3f",
-                        target_wet);
+                log_msg("ground wetness CB patch active (copy_buffer fallback): ClearStream cb1[26].w=%.3f params=0x%llx",
+                        target_wet, static_cast<unsigned long long>(mask));
             }
         }
     }
@@ -2075,47 +2207,62 @@ void on_reset_command_list(reshade::api::command_list *cmd)
         tl_wet_gbuffer_cmd = 0;
     if (tl_wet_pending_cmd == native)
         tl_wet_pending_cmd = 0;
-    if (tl_wet_tbl_cmd == native)
-    {
-        tl_wet_tbl_cmd = 0;
-        tl_wet_tbl = {0};
-    }
     if (!tl_gfx_tables.empty())
         tl_gfx_tables.erase(native);
+    {
+        const std::lock_guard wlock(g_wet_exec_mutex);
+        if (!g_cmd_wet_uploads.empty())
+            g_cmd_wet_uploads.erase(native);
+    }
+}
+
+void on_execute_command_list(reshade::api::command_queue *queue, reshade::api::command_list *cmd)
+{
+    if (!queue || !cmd || !g_wet_capture_done.load(std::memory_order_acquire) ||
+        !g_wet_override_active.load(std::memory_order_acquire))
+        return;
+
+    reshade::api::device *dev = queue->get_device();
+    if (!dev)
+        return;
+
+    std::vector<WetUploadTarget> targets;
+    {
+        const std::lock_guard wlock(g_wet_exec_mutex);
+        if (dev != g_wet_exec_dev || g_cmd_wet_uploads.empty())
+            return;
+        const auto it = g_cmd_wet_uploads.find(cmd->get_native());
+        if (it == g_cmd_wet_uploads.end() || it->second.empty())
+            return;
+        targets = std::move(it->second);
+        g_cmd_wet_uploads.erase(it);
+    }
+
+    const float target_wet = std::bit_cast<float>(g_wet_target_bits.load(std::memory_order_acquire));
+    const uint64_t mask = g_wet_param_mask.load(std::memory_order_relaxed);
+    for (const auto &t : targets)
+    {
+        if (t.buf != 0)
+            write_wetness_to_upload_cb(dev, t.buf, t.offset, target_wet, mask);
+    }
 }
 
 void on_bind_pipeline(reshade::api::command_list *cmd, reshade::api::pipeline_stage stages, reshade::api::pipeline pso)
 {
     if ((stages & reshade::api::pipeline_stage::pixel_shader) == reshade::api::pipeline_stage::pixel_shader &&
-        g_has_gbuffer_pso.load(std::memory_order_relaxed))
+        !g_wet_capture_done.load(std::memory_order_relaxed) &&
+        g_has_gbuffer_pso.load(std::memory_order_relaxed) &&
+        g_session_active.load(std::memory_order_relaxed))
     {
-        const bool wet_captured = g_wet_capture_done.load(std::memory_order_relaxed);
-        const bool wet_on = wet_captured ? g_wet_override_active.load(std::memory_order_relaxed)
-                                         : g_session_active.load(std::memory_order_relaxed);
-        if (wet_on)
+        const uint64_t native = cmd->get_native();
+        if (is_gbuffer_pso(pso.handle))
         {
-            const uint64_t native = cmd->get_native();
-            if (is_gbuffer_pso(pso.handle))
-            {
-                if (!wet_captured)
-                {
-                    tl_wet_pending_cmd = native;
-                    capture_gbuffer_cb1(cmd, native);
-                }
-                else
-                {
-                    tl_wet_gbuffer_cmd = native;
-                    if (tl_wet_tbl_cmd == native && tl_wet_tbl.handle != 0)
-                        patch_wetness_table(cmd, tl_wet_tbl);
-                }
-            }
-            else
-            {
-                if (tl_wet_gbuffer_cmd == native)
-                    tl_wet_gbuffer_cmd = 0;
-                if (tl_wet_pending_cmd == native)
-                    tl_wet_pending_cmd = 0;
-            }
+            tl_wet_pending_cmd = native;
+            capture_gbuffer_cb1(cmd, native);
+        }
+        else if (tl_wet_pending_cmd == native)
+        {
+            tl_wet_pending_cmd = 0;
         }
     }
 
@@ -2183,23 +2330,15 @@ void on_bind_descriptor_tables(reshade::api::command_list *cmd, reshade::api::sh
         }
         else if (g_wet_override_active.load(std::memory_order_relaxed))
         {
-            const uint32_t wparam = g_wet_cb_param;
-            if (wparam >= first && wparam < first + count)
+            const uint64_t pmask = g_wet_param_mask.load(std::memory_order_relaxed);
+            const bool scanning = (GetTickCount64() < g_wet_scan_until_ms.load(std::memory_order_relaxed));
+            for (uint32_t i = 0; i < count; ++i)
             {
-                const auto tbl = tables[wparam - first];
-                if (tbl.handle != 0)
-                {
-                    const uint64_t cmd_native = cmd->get_native();
-                    if (tl_wet_gbuffer_cmd == cmd_native)
-                    {
-                        patch_wetness_table(cmd, tbl);
-                    }
-                    else
-                    {
-                        tl_wet_tbl_cmd = cmd_native;
-                        tl_wet_tbl = tbl;
-                    }
-                }
+                const uint32_t param = first + i;
+                if (param >= 64u || tables[i].handle == 0)
+                    continue;
+                if (scanning || (pmask & (1ULL << param)) != 0)
+                    patch_wetness_table(cmd, param, tables[i]);
             }
         }
     }
@@ -2905,6 +3044,14 @@ void build_worker()
     CbTransform snow_built_cb{};
     ULONGLONG snow_last_build_ms = 0;
 
+    std::vector<uint8_t> ui_grid_buf(cswx::kMaxGridTableBytes);
+    uint64_t ui_grid_prov_ver = 0;
+    int64_t ui_grid_utc_min = -1;
+    uint32_t ui_grid_prov = UINT32_MAX;
+    bool ui_grid_eu = false;
+    double ui_grid_lat = NAN, ui_grid_lon = NAN;
+    ULONGLONG ui_grid_last_ms = 0;
+
     while (!g_stop_threads.load(std::memory_order_relaxed))
     {
         {
@@ -2922,14 +3069,72 @@ void build_worker()
             const std::lock_guard lock(g_state_mutex);
             s = g_settings;
         }
-        if (!s.dynamic_clouds)
-            continue;
-
         const ULONGLONG now_ms = GetTickCount64();
-        const uint64_t s_ver = g_settings_ver.load(std::memory_order_relaxed);
         const uint64_t prov_ver =
             (s.provider == cswx::Provider::DwdIcon) ? dwd_icon::data_version() : noaa_gfs::data_version();
         const int64_t utc_min = s.historical ? (g_sim_utc_s.load(std::memory_order_relaxed) / 60LL) : 0LL;
+
+        // Publish raw unsmoothed grid and route vertical profile for the companion UI when connected.
+        if (g_ui_connected.load(std::memory_order_relaxed))
+        {
+            const double plat = std::isfinite(g_cb_lat.load(std::memory_order_relaxed))
+                                    ? g_cb_lat.load(std::memory_order_relaxed)
+                                    : g_plane_lat.load(std::memory_order_relaxed);
+            const double plon = std::isfinite(g_cb_lon.load(std::memory_order_relaxed))
+                                    ? g_cb_lon.load(std::memory_order_relaxed)
+                                    : g_plane_lon.load(std::memory_order_relaxed);
+            const uint32_t p_u32 = static_cast<uint32_t>(s.provider);
+            const bool ui_need_grid =
+                g_grid_ipc.ptr() && std::isfinite(plat) && std::isfinite(plon) &&
+                (ui_grid_prov_ver != prov_ver || ui_grid_utc_min != utc_min || ui_grid_prov != p_u32 ||
+                 ui_grid_eu != s.icon_eu || !std::isfinite(ui_grid_lat) ||
+                 std::abs(plat - ui_grid_lat) > 0.05 || std::abs(plon - ui_grid_lon) > 0.05 ||
+                 (now_ms - ui_grid_last_ms) >= 2000ULL);
+            if (ui_need_grid)
+            {
+                const bool ok = (s.provider == cswx::Provider::DwdIcon)
+                                    ? dwd_icon::fill_grid_table(plat, plon, ui_grid_buf.data(), false)
+                                    : noaa_gfs::fill_grid_table(plat, plon, ui_grid_buf.data(), false);
+                if (ok)
+                {
+                    std::memcpy(g_grid_ipc.ptr(), ui_grid_buf.data(), cswx::kMaxGridTableBytes);
+                    g_ipc_grid_seq.fetch_add(1, std::memory_order_release);
+                    ui_grid_prov_ver = prov_ver;
+                    ui_grid_utc_min = utc_min;
+                    ui_grid_prov = p_u32;
+                    ui_grid_eu = s.icon_eu;
+                    ui_grid_lat = plat;
+                    ui_grid_lon = plon;
+                    ui_grid_last_ms = now_ms;
+                }
+            }
+            if (auto *rp = g_route_ipc.ptr())
+            {
+                const uint32_t req = rp->req_seq;
+                if (req != 0 && req != rp->resp_seq && rp->magic == cswx::kIpcMagic && rp->version == cswx::kIpcVersion)
+                {
+                    const uint32_t n = std::min(rp->count, cswx::kMaxRouteSamples);
+                    if (n > 0)
+                    {
+                        const bool sok = (s.provider == cswx::Provider::DwdIcon)
+                                             ? dwd_icon::sample_columns(rp->lats, rp->lons, n, rp->cols)
+                                             : noaa_gfs::sample_columns(rp->lats, rp->lons, n, rp->cols);
+                        rp->valid = sok ? 1u : 0u;
+                    }
+                    else
+                    {
+                        rp->valid = 0u;
+                    }
+                    std::atomic_thread_fence(std::memory_order_release);
+                    rp->resp_seq = req;
+                }
+            }
+        }
+
+        if (!s.dynamic_clouds)
+            continue;
+
+        const uint64_t s_ver = g_settings_ver.load(std::memory_order_relaxed);
 
         // 1. Async snow staging build (when DWD ICON + snow injection + ch_snowIceBlend captured)
         if (g_snow_capture_done.load(std::memory_order_acquire) && s.provider == cswx::Provider::DwdIcon &&
@@ -4202,12 +4407,6 @@ bool on_dispatch(reshade::api::command_list *cmd, uint32_t gx, uint32_t gy, uint
     }
     return false;
 }
-
-void on_present(reshade::api::command_queue *, reshade::api::swapchain *, const reshade::api::rect *,
-                const reshade::api::rect *, uint32_t, const reshade::api::rect *)
-{
-    g_wet_frame_gen.fetch_add(1, std::memory_order_relaxed);
-}
 } // namespace
 
 extern "C" __declspec(dllexport) const char *NAME = "ClearStream WX v0.2.0";
@@ -4224,6 +4423,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         g_addon_mutex = CreateMutexW(nullptr, FALSE, L"Local\\ClearStreamWX_AddonLoaded");
         reset_log();
         g_ipc.open();
+        g_grid_ipc.open(cswx::kGridIpcMappingName, cswx::kMaxGridTableBytes);
+        g_route_ipc.open(cswx::kRouteIpcMappingName);
         {
             const std::lock_guard lock(g_state_mutex);
             g_settings = cswx::load_settings_ini();
@@ -4259,11 +4460,11 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         reshade::register_event<reshade::addon_event::bind_pipeline>(on_bind_pipeline);
         reshade::register_event<reshade::addon_event::bind_descriptor_tables>(on_bind_descriptor_tables);
         reshade::register_event<reshade::addon_event::reset_command_list>(on_reset_command_list);
+        reshade::register_event<reshade::addon_event::execute_command_list>(on_execute_command_list);
         reshade::register_event<reshade::addon_event::copy_buffer_to_texture>(on_copy_buffer_to_texture);
         reshade::register_event<reshade::addon_event::copy_texture_region>(on_copy_texture_region);
         reshade::register_event<reshade::addon_event::copy_resource>(on_copy_resource);
         reshade::register_event<reshade::addon_event::dispatch>(on_dispatch);
-        reshade::register_event<reshade::addon_event::present>(on_present);
     }
     else if (reason == DLL_PROCESS_DETACH)
     {
@@ -4277,6 +4478,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
             g_build_thread.detach();
         reshade::unregister_addon(hModule);
         g_ipc.close();
+        g_grid_ipc.close();
+        g_route_ipc.close();
         if (g_addon_mutex)
         {
             CloseHandle(g_addon_mutex);

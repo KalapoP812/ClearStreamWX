@@ -1,287 +1,909 @@
+#include "map_wx.h"
 #include "settings_store.h"
 #include "weather_grid.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
-#include <commctrl.h>
+#include <dwmapi.h>
+#include <objbase.h>
 #include <shellapi.h>
+#include <shlwapi.h>
+#include <winhttp.h>
 
+#include "WebView2.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
 #include <string>
-
-#pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+#include <thread>
+#include <vector>
 
 namespace
 {
-enum ControlId
-{
-    ID_CHK_DYNAMIC = 101,
-    ID_CMB_PROVIDER = 102,
-    ID_CHK_ICON_EU = 103,
-    ID_CHK_HISTORICAL = 104,
-    ID_SLD_SCATTER = 105,
-    ID_SLD_BLEND = 106,
-    ID_SLD_SMOOTH = 107,
-    ID_SLD_STRUCTURE = 108,
-    ID_LBL_SCATTER = 109,
-    ID_LBL_BLEND = 110,
-    ID_LBL_SMOOTH = 111,
-    ID_LBL_STRUCTURE = 112,
-    ID_SLD_VBLEED = 113,
-    ID_LBL_VBLEED = 114,
-    ID_BTN_RESET = 115,
-    ID_BTN_DATA_DIR = 116,
-    ID_LBL_STATUS = 117,
-    ID_LBL_LOG = 118,
-    ID_CHK_ICON_SNOW = 119,
-    ID_CHK_WETNESS = 120,
-    ID_TIMER_POLL = 1
-};
+constexpr UINT kTimerId = 1;
+constexpr UINT kMsgSimBriefDone = WM_APP + 101;
+constexpr UINT kMsgMapWxUpdated = WM_APP + 102;
+constexpr WORD kAppIconId = 101;
+constexpr wchar_t kWndClass[] = L"ClearStreamWXWebViewClass";
 
 cswx::IpcChannel g_ipc;
 cswx::WeatherSettings g_settings;
-HFONT g_font = nullptr;
-HFONT g_bold_font = nullptr;
+uint32_t g_last_seq = 0;
+
 HWND g_hwnd = nullptr;
+ICoreWebView2Controller *g_controller = nullptr;
+ICoreWebView2 *g_webview = nullptr;
+bool g_ui_ready = false;
 
-void push_settings()
+std::mutex g_sb_mutex;
+std::string g_sb_result_json;
+bool g_sb_ok = false;
+std::string g_sb_err;
+std::atomic<bool> g_sb_fetching{false};
+
+std::mutex g_vp_mutex;
+map_wx::ViewportRequest g_last_vp_req{};
+bool g_has_vp_req = false;
+uint64_t g_last_sent_map_ver = 0;
+std::vector<float> g_route_lats;
+std::vector<float> g_route_lons;
+uint64_t g_last_sent_route_ver = 0;
+
+std::wstring utf8_to_wide(const std::string &s)
 {
-    cswx::save_settings_ini(g_settings);
-    g_ipc.write_settings(g_settings);
+    if (s.empty())
+        return L"";
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    if (n > 0)
+        MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+    return w;
 }
 
-void sync_ui_from_settings(HWND hwnd)
+std::string wide_to_utf8(const std::wstring &w)
 {
-    SendDlgItemMessageW(hwnd, ID_CHK_DYNAMIC, BM_SETCHECK, g_settings.dynamic_clouds ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendDlgItemMessageW(hwnd, ID_CMB_PROVIDER, CB_SETCURSEL, static_cast<WPARAM>(g_settings.provider), 0);
-    SendDlgItemMessageW(hwnd, ID_CHK_ICON_EU, BM_SETCHECK, g_settings.icon_eu ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendDlgItemMessageW(hwnd, ID_CHK_ICON_SNOW, BM_SETCHECK, g_settings.inject_snow ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendDlgItemMessageW(hwnd, ID_CHK_WETNESS, BM_SETCHECK, g_settings.persistent_wetness ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendDlgItemMessageW(hwnd, ID_CHK_HISTORICAL, BM_SETCHECK, g_settings.historical ? BST_CHECKED : BST_UNCHECKED, 0);
-
-    const int sc = static_cast<int>(std::lround(g_settings.scatter * 100.0f));
-    const int cb = static_cast<int>(std::lround(g_settings.cell_blend * 100.0f));
-    const int sm = static_cast<int>(std::lround(g_settings.grid_smooth * 100.0f));
-    const int cs = static_cast<int>(std::lround(g_settings.cloud_structure * 100.0f));
-    const int vb = static_cast<int>(std::lround(g_settings.vert_bleed * 100.0f));
-    SendDlgItemMessageW(hwnd, ID_SLD_SCATTER, TBM_SETPOS, TRUE, sc);
-    SendDlgItemMessageW(hwnd, ID_SLD_BLEND, TBM_SETPOS, TRUE, cb);
-    SendDlgItemMessageW(hwnd, ID_SLD_SMOOTH, TBM_SETPOS, TRUE, sm);
-    SendDlgItemMessageW(hwnd, ID_SLD_STRUCTURE, TBM_SETPOS, TRUE, cs);
-    SendDlgItemMessageW(hwnd, ID_SLD_VBLEED, TBM_SETPOS, TRUE, vb);
-
-    wchar_t buf[32];
-    swprintf(buf, 32, L"%d %%", sc);
-    SetDlgItemTextW(hwnd, ID_LBL_SCATTER, buf);
-    swprintf(buf, 32, L"%d %%", cb);
-    SetDlgItemTextW(hwnd, ID_LBL_BLEND, buf);
-    swprintf(buf, 32, L"%d %%", sm);
-    SetDlgItemTextW(hwnd, ID_LBL_SMOOTH, buf);
-    swprintf(buf, 32, L"%d %%", cs);
-    SetDlgItemTextW(hwnd, ID_LBL_STRUCTURE, buf);
-    swprintf(buf, 32, L"%d %%", vb);
-    SetDlgItemTextW(hwnd, ID_LBL_VBLEED, buf);
-
-    const BOOL dyn = g_settings.dynamic_clouds ? TRUE : FALSE;
-    EnableWindow(GetDlgItem(hwnd, ID_CMB_PROVIDER), dyn);
-    EnableWindow(GetDlgItem(hwnd, ID_CHK_ICON_EU),
-                 dyn && (g_settings.provider == cswx::Provider::DwdIcon) ? TRUE : FALSE);
-    EnableWindow(GetDlgItem(hwnd, ID_CHK_ICON_SNOW),
-                 dyn && (g_settings.provider == cswx::Provider::DwdIcon) ? TRUE : FALSE);
-    EnableWindow(GetDlgItem(hwnd, ID_CHK_WETNESS), dyn);
-    EnableWindow(GetDlgItem(hwnd, ID_CHK_HISTORICAL), dyn);
-    EnableWindow(GetDlgItem(hwnd, ID_SLD_SCATTER), dyn);
-    EnableWindow(GetDlgItem(hwnd, ID_SLD_BLEND), dyn);
-    EnableWindow(GetDlgItem(hwnd, ID_SLD_SMOOTH), dyn);
-    EnableWindow(GetDlgItem(hwnd, ID_SLD_STRUCTURE), dyn);
-    EnableWindow(GetDlgItem(hwnd, ID_SLD_VBLEED), dyn);
+    if (w.empty())
+        return "";
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string s(static_cast<size_t>(n), '\0');
+    if (n > 0)
+        WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
+    return s;
 }
 
-void update_telemetry(HWND hwnd)
+std::string json_escape(const std::string &in)
 {
-    const cswx::SharedState *st = g_ipc.ptr();
-    if (!st)
-        return;
-
-    wchar_t hdr[256];
-    const wchar_t *sim = !st->sim_connected ? L"SimConnect: Waiting for MSFS 2024"
-                         : st->session_active ? L"SimConnect: Connected (In Session)"
-                                              : L"SimConnect: Connected (In Menu / Standby)";
-    const wchar_t *hook = st->hook_active ? L"Clouds Hook: Active" : L"Clouds Hook: Standby";
-    if (st->sim_connected && st->session_active && std::isfinite(st->plane_lat) && std::isfinite(st->plane_lon))
+    std::string out;
+    out.reserve(in.size() + 8);
+    for (unsigned char c : in)
     {
-        swprintf(hdr, 256, L"%s  |  %s\nPosition: %.3f°, %.3f°  |  Active GPU grid: %ux%u",
-                 sim, hook, st->plane_lat, st->plane_lon, st->active_grid_n, st->active_grid_n);
+        switch (c)
+        {
+        case '"':
+            out += "\\\"";
+            break;
+        case '\\':
+            out += "\\\\";
+            break;
+        case '\b':
+            out += "\\b";
+            break;
+        case '\f':
+            out += "\\f";
+            break;
+        case '\n':
+            out += "\\n";
+            break;
+        case '\r':
+            out += "\\r";
+            break;
+        case '\t':
+            out += "\\t";
+            break;
+        default:
+            if (c < 0x20)
+            {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                out += buf;
+            }
+            else
+            {
+                out.push_back(static_cast<char>(c));
+            }
+            break;
+        }
+    }
+    return out;
+}
+
+std::string base64_encode(const uint8_t *data, size_t len)
+{
+    static constexpr char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    size_t i = 0;
+    while (i + 3 <= len)
+    {
+        const uint32_t v = (static_cast<uint32_t>(data[i]) << 16) | (static_cast<uint32_t>(data[i + 1]) << 8) |
+                           static_cast<uint32_t>(data[i + 2]);
+        out.push_back(kB64[(v >> 18) & 63]);
+        out.push_back(kB64[(v >> 12) & 63]);
+        out.push_back(kB64[(v >> 6) & 63]);
+        out.push_back(kB64[v & 63]);
+        i += 3;
+    }
+    const size_t rem = len - i;
+    if (rem == 1)
+    {
+        const uint32_t v = static_cast<uint32_t>(data[i]) << 16;
+        out.push_back(kB64[(v >> 18) & 63]);
+        out.push_back(kB64[(v >> 12) & 63]);
+        out.push_back('=');
+        out.push_back('=');
+    }
+    else if (rem == 2)
+    {
+        const uint32_t v = (static_cast<uint32_t>(data[i]) << 16) | (static_cast<uint32_t>(data[i + 1]) << 8);
+        out.push_back(kB64[(v >> 18) & 63]);
+        out.push_back(kB64[(v >> 12) & 63]);
+        out.push_back(kB64[(v >> 6) & 63]);
+        out.push_back('=');
+    }
+    return out;
+}
+
+void post_json_to_ui(const std::string &json)
+{
+    if (!g_webview || !g_ui_ready)
+        return;
+    const std::wstring w = utf8_to_wide(json);
+    g_webview->PostWebMessageAsJson(w.c_str());
+}
+
+bool json_find_key_pos(const std::string &js, const char *key, size_t &val_pos)
+{
+    const std::string pat = std::string("\"") + key + "\"";
+    size_t pos = 0;
+    while ((pos = js.find(pat, pos)) != std::string::npos)
+    {
+        size_t colon = pos + pat.size();
+        while (colon < js.size() && std::isspace(static_cast<unsigned char>(js[colon])))
+            ++colon;
+        if (colon < js.size() && js[colon] == ':')
+        {
+            val_pos = colon + 1;
+            while (val_pos < js.size() && std::isspace(static_cast<unsigned char>(js[val_pos])))
+                ++val_pos;
+            return val_pos < js.size();
+        }
+        pos += pat.size();
+    }
+    return false;
+}
+
+bool json_get_string(const std::string &js, const char *key, std::string &out)
+{
+    size_t p = 0;
+    if (!json_find_key_pos(js, key, p) || js[p] != '"')
+        return false;
+    ++p;
+    out.clear();
+    while (p < js.size())
+    {
+        char c = js[p++];
+        if (c == '"')
+            return true;
+        if (c == '\\' && p < js.size())
+        {
+            char esc = js[p++];
+            switch (esc)
+            {
+            case '"':
+            case '\\':
+            case '/':
+                out.push_back(esc);
+                break;
+            case 'n':
+                out.push_back('\n');
+                break;
+            case 'r':
+                out.push_back('\r');
+                break;
+            case 't':
+                out.push_back('\t');
+                break;
+            default:
+                out.push_back(esc);
+                break;
+            }
+        }
+        else
+        {
+            out.push_back(c);
+        }
+    }
+    return false;
+}
+
+bool json_get_bool(const std::string &js, const char *key, bool &out)
+{
+    size_t p = 0;
+    if (!json_find_key_pos(js, key, p))
+        return false;
+    if (js.compare(p, 4, "true") == 0 || js[p] == '1')
+    {
+        out = true;
+        return true;
+    }
+    if (js.compare(p, 5, "false") == 0 || js[p] == '0')
+    {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
+bool json_get_double(const std::string &js, const char *key, double &out)
+{
+    size_t p = 0;
+    if (!json_find_key_pos(js, key, p))
+        return false;
+    char *endp = nullptr;
+    const double v = std::strtod(js.c_str() + p, &endp);
+    if (endp == js.c_str() + p)
+        return false;
+    out = v;
+    return true;
+}
+
+bool json_get_float_array(const std::string &js, const char *key, std::vector<float> &out)
+{
+    out.clear();
+    size_t p = 0;
+    if (!json_find_key_pos(js, key, p) || js[p] != '[')
+        return false;
+    ++p;
+    const char *cur = js.c_str() + p;
+    while (*cur)
+    {
+        while (*cur && (std::isspace(static_cast<unsigned char>(*cur)) || *cur == ','))
+            ++cur;
+        if (*cur == ']')
+            return true;
+        char *endp = nullptr;
+        const float v = std::strtof(cur, &endp);
+        if (endp == cur)
+            return false;
+        out.push_back(v);
+        cur = endp;
+    }
+    return false;
+}
+
+std::filesystem::path simbrief_cache_path()
+{
+    return cswx::data_dir() / "simbrief_cache.json";
+}
+
+bool winhttp_get_utf8(const std::wstring &host, const std::wstring &path, std::string &out_body, std::string &out_err)
+{
+    out_body.clear();
+    out_err.clear();
+    HINTERNET hSess = WinHttpOpen(L"ClearStreamWX/0.2.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+                                  WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSess)
+    {
+        out_err = "WinHttpOpen failed";
+        return false;
+    }
+    WinHttpSetTimeouts(hSess, 5000, 10000, 10000, 15000);
+    HINTERNET hConn = WinHttpConnect(hSess, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (!hConn)
+    {
+        WinHttpCloseHandle(hSess);
+        out_err = "WinHttpConnect failed";
+        return false;
+    }
+    HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                        WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (!hReq)
+    {
+        WinHttpCloseHandle(hConn);
+        WinHttpCloseHandle(hSess);
+        out_err = "WinHttpOpenRequest failed";
+        return false;
+    }
+    bool ok = false;
+    if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(hReq, nullptr))
+    {
+        DWORD status = 0, ssz = sizeof(status);
+        WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
+                            &status, &ssz, WINHTTP_NO_HEADER_INDEX);
+        DWORD avail = 0;
+        while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0)
+        {
+            const size_t cur = out_body.size();
+            out_body.resize(cur + avail);
+            DWORD read_bytes = 0;
+            if (!WinHttpReadData(hReq, out_body.data() + cur, avail, &read_bytes))
+                break;
+            out_body.resize(cur + read_bytes);
+            if (out_body.size() > 8u * 1024u * 1024u)
+                break;
+        }
+        if (status == 200 && !out_body.empty())
+            ok = true;
+        else
+            out_err = "HTTP " + std::to_string(status);
     }
     else
     {
-        swprintf(hdr, 256, L"%s  |  %s\nPosition: --", sim, hook);
+        out_err = "Network request failed (" + std::to_string(GetLastError()) + ")";
     }
-    SetDlgItemTextW(hwnd, ID_LBL_STATUS, hdr);
-
-    std::wstring wmsg(st->status_text, st->status_text + strnlen(st->status_text, sizeof(st->status_text)));
-    SetDlgItemTextW(hwnd, ID_LBL_LOG, wmsg.c_str());
+    WinHttpCloseHandle(hReq);
+    WinHttpCloseHandle(hConn);
+    WinHttpCloseHandle(hSess);
+    return ok;
 }
 
-HWND add_ctrl(HWND parent, const wchar_t *cls, const wchar_t *text, DWORD style, int x, int y, int w, int h, int id,
-              HFONT font = nullptr)
+std::string url_encode(const std::string &s)
 {
-    HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, x, y, w, h, parent,
-                             reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
-    SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(font ? font : g_font), TRUE);
-    return c;
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : s)
+    {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~')
+            out.push_back(static_cast<char>(c));
+        else
+        {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0xF]);
+            out.push_back(kHex[c & 0xF]);
+        }
+    }
+    return out;
 }
+
+void start_simbrief_fetch(std::string user_or_id)
+{
+    if (g_sb_fetching.exchange(true))
+        return;
+    std::thread([user_or_id = std::move(user_or_id)]() {
+        std::string trimmed = user_or_id;
+        const size_t a = trimmed.find_first_not_of(" \t\r\n");
+        const size_t b = trimmed.find_last_not_of(" \t\r\n");
+        trimmed = (a == std::string::npos) ? std::string() : trimmed.substr(a, b - a + 1);
+
+        bool all_digits = !trimmed.empty();
+        for (unsigned char c : trimmed)
+        {
+            if (!std::isdigit(c))
+            {
+                all_digits = false;
+                break;
+            }
+        }
+        std::string body, err;
+        bool ok = false;
+        if (trimmed.empty())
+        {
+            err = "Enter a SimBrief username or Pilot ID first";
+        }
+        else
+        {
+            const std::string param = all_digits ? ("userid=" + trimmed) : ("username=" + url_encode(trimmed));
+            const std::wstring path = utf8_to_wide("/api/xml.fetcher.php?" + param + "&json=v2");
+            ok = winhttp_get_utf8(L"www.simbrief.com", path, body, err);
+            if (ok && body.find("\"fetch\"") == std::string::npos && body.find("\"origin\"") == std::string::npos)
+            {
+                ok = false;
+                err = "Invalid SimBrief response";
+            }
+            if (ok)
+            {
+                std::ofstream out(simbrief_cache_path(), std::ios::binary | std::ios::trunc);
+                if (out.is_open())
+                    out.write(body.data(), static_cast<std::streamsize>(body.size()));
+            }
+        }
+        {
+            const std::lock_guard lock(g_sb_mutex);
+            g_sb_ok = ok;
+            g_sb_result_json = ok ? std::move(body) : std::string();
+            g_sb_err = std::move(err);
+        }
+        g_sb_fetching.store(false);
+        if (g_hwnd)
+            PostMessageW(g_hwnd, kMsgSimBriefDone, 0, 0);
+    }).detach();
+}
+
+void push_cached_simbrief_to_ui()
+{
+    std::ifstream in(simbrief_cache_path(), std::ios::binary);
+    if (!in.is_open())
+        return;
+    std::string cached((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (!cached.empty() && cached.front() == '{')
+        post_json_to_ui("{\"type\":\"simbrief\",\"ok\":true,\"cached\":true,\"payload\":" + cached + "}");
+}
+
+std::string build_telemetry_json(const cswx::SharedState *st, bool include_settings)
+{
+    const bool sim_conn = st && st->sim_connected != 0;
+    const bool sess_act = st && st->session_active != 0;
+    const bool hook_act = st && st->hook_active != 0;
+    const bool fetching = st && st->data_fetching != 0;
+    const bool ready = st && st->data_ready != 0;
+    const double lat = (st && std::isfinite(st->plane_lat)) ? st->plane_lat : NAN;
+    const double lon = (st && std::isfinite(st->plane_lon)) ? st->plane_lon : NAN;
+    const double alt = (st && std::isfinite(st->plane_alt_ft)) ? st->plane_alt_ft : NAN;
+    const double gs = (st && std::isfinite(st->plane_gs_kt)) ? st->plane_gs_kt : NAN;
+    const double hdg = (st && std::isfinite(st->plane_hdg_deg)) ? st->plane_hdg_deg : NAN;
+    const int64_t utc_s = st ? st->sim_utc_s : -1;
+    const uint32_t gn = st ? st->active_grid_n : 0;
+    const float water = st ? st->water_mm : 0.0f;
+    const float wet_cb = st ? st->shader_wetness : 0.0f;
+    const std::string status_str = st ? std::string(st->status_text) : std::string("Waiting for MSFS 2024...");
+    const auto mstat = map_wx::status();
+
+    auto num_or_null = [](double v, const char *fmt) -> std::string {
+        if (!std::isfinite(v))
+            return "null";
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), fmt, v);
+        return buf;
+    };
+
+    char hdr[1200];
+    std::snprintf(
+        hdr, sizeof(hdr),
+        "{\"type\":\"telemetry\",\"sim_connected\":%s,\"session_active\":%s,\"hook_active\":%s,"
+        "\"data_fetching\":%s,\"data_ready\":%s,\"active_grid_n\":%u,"
+        "\"map_fetching\":%s,\"map_ready\":%s,\"map_label\":\"%s\","
+        "\"plane_lat\":%s,\"plane_lon\":%s,\"plane_alt_ft\":%s,\"plane_gs_kt\":%s,\"plane_hdg_deg\":%s,"
+        "\"sim_utc_s\":%lld,\"water_mm\":%.3f,\"shader_wetness\":%.3f,\"status_text\":\"%s\"",
+        sim_conn ? "true" : "false", sess_act ? "true" : "false", hook_act ? "true" : "false",
+        fetching ? "true" : "false", ready ? "true" : "false", gn,
+        mstat.fetching ? "true" : "false", mstat.ready ? "true" : "false", json_escape(mstat.label).c_str(),
+        num_or_null(lat, "%.6f").c_str(), num_or_null(lon, "%.6f").c_str(),
+        num_or_null(alt, "%.1f").c_str(), num_or_null(gs, "%.1f").c_str(),
+        num_or_null(hdg, "%.1f").c_str(), static_cast<long long>(utc_s), water, wet_cb,
+        json_escape(status_str).c_str());
+
+    std::string out = hdr;
+    if (include_settings)
+    {
+        char sbuf[1024];
+        std::snprintf(
+            sbuf, sizeof(sbuf),
+            ",\"settings\":{\"dynamic_clouds\":%s,\"provider\":%u,\"icon_eu\":%s,\"inject_snow\":%s,"
+            "\"persistent_wetness\":%s,\"historical\":%s,\"scatter\":%.3f,\"cell_blend\":%.3f,"
+            "\"grid_smooth\":%.3f,\"cloud_structure\":%.3f,\"vert_bleed\":%.3f,\"simbrief_user\":\"%s\"}",
+            g_settings.dynamic_clouds ? "true" : "false", static_cast<unsigned>(g_settings.provider),
+            g_settings.icon_eu ? "true" : "false", g_settings.inject_snow ? "true" : "false",
+            g_settings.persistent_wetness ? "true" : "false", g_settings.historical ? "true" : "false",
+            g_settings.scatter, g_settings.cell_blend, g_settings.grid_smooth, g_settings.cloud_structure,
+            g_settings.vert_bleed, json_escape(g_settings.simbrief_user).c_str());
+        out += sbuf;
+    }
+    out += "}";
+    return out;
+}
+
+void push_viewport_wx(bool force)
+{
+    map_wx::ViewportRequest req{};
+    {
+        const std::lock_guard lk(g_vp_mutex);
+        if (!g_has_vp_req)
+            return;
+        req = g_last_vp_req;
+    }
+    const uint64_t ver = map_wx::data_version();
+    if (!force && ver == g_last_sent_map_ver)
+        return;
+    std::vector<uint8_t> bin;
+    if (!map_wx::sample_viewport(req, bin))
+        return;
+    g_last_sent_map_ver = ver;
+    post_json_to_ui("{\"type\":\"map_wx\",\"b64\":\"" + base64_encode(bin.data(), bin.size()) + "\"}");
+}
+
+void push_route_wx(bool force)
+{
+    std::vector<float> lats, lons;
+    {
+        const std::lock_guard lk(g_vp_mutex);
+        if (g_route_lats.empty() || g_route_lats.size() != g_route_lons.size())
+            return;
+        lats = g_route_lats;
+        lons = g_route_lons;
+    }
+    const uint64_t ver = map_wx::data_version();
+    if (!force && ver == g_last_sent_route_ver)
+        return;
+    std::vector<float> cols;
+    const bool ok = map_wx::sample_route(lats.data(), lons.data(), lats.size(),
+                                         static_cast<int>(g_settings.provider), g_settings.icon_eu, cols);
+    if (!ok)
+        return;
+    g_last_sent_route_ver = ver;
+    const std::string b64 = base64_encode(reinterpret_cast<const uint8_t *>(cols.data()), cols.size() * sizeof(float));
+    char hdr[160];
+    std::snprintf(hdr, sizeof(hdr), "{\"type\":\"route_wx\",\"valid\":true,\"count\":%zu,\"cols_b64\":\"", lats.size());
+    post_json_to_ui(std::string(hdr) + b64 + "\"}");
+}
+
+void sync_map_wx_config()
+{
+    const auto *st = g_ipc.ptr();
+    const int64_t utc_s = (g_settings.historical && st && st->sim_utc_s > 0) ? st->sim_utc_s : -1;
+    double flat = 47.0, flon = 10.0, fzoom = 5.0;
+    {
+        const std::lock_guard lk(g_vp_mutex);
+        if (g_has_vp_req)
+        {
+            flat = 0.5 * (g_last_vp_req.south + g_last_vp_req.north);
+            flon = 0.5 * (g_last_vp_req.west + g_last_vp_req.east);
+            fzoom = g_last_vp_req.zoom;
+        }
+    }
+    map_wx::set_config(static_cast<int>(g_settings.provider), g_settings.icon_eu, utc_s, flat, flon, fzoom);
+}
+
+void handle_ui_message(const std::string &msg)
+{
+    std::string cmd;
+    if (!json_get_string(msg, "cmd", cmd))
+        return;
+
+    if (cmd == "ready")
+    {
+        g_ui_ready = true;
+        if (auto *st = g_ipc.ptr())
+        {
+            st->ui_heartbeat_ms = GetTickCount64();
+            g_last_seq = st->settings_seq;
+            const std::string saved_sb = g_settings.simbrief_user;
+            g_settings = g_ipc.read_settings();
+            if (g_settings.simbrief_user.empty() && !saved_sb.empty())
+            {
+                g_settings.simbrief_user = saved_sb;
+                g_ipc.write_settings(g_settings);
+                g_last_seq = st->settings_seq;
+            }
+            post_json_to_ui(build_telemetry_json(st, true));
+        }
+        else
+        {
+            post_json_to_ui(build_telemetry_json(nullptr, true));
+        }
+        push_cached_simbrief_to_ui();
+        push_viewport_wx(true);
+        push_route_wx(true);
+    }
+    else if (cmd == "set_settings")
+    {
+        bool bval = false;
+        double dval = 0.0;
+        std::string sval;
+        if (json_get_bool(msg, "dynamic_clouds", bval))
+            g_settings.dynamic_clouds = bval;
+        if (json_get_double(msg, "provider", dval))
+            g_settings.provider = (dval >= 0.5) ? cswx::Provider::DwdIcon : cswx::Provider::NoaaGfs;
+        if (json_get_bool(msg, "icon_eu", bval))
+            g_settings.icon_eu = bval;
+        if (json_get_bool(msg, "inject_snow", bval))
+            g_settings.inject_snow = bval;
+        if (json_get_bool(msg, "persistent_wetness", bval))
+            g_settings.persistent_wetness = bval;
+        if (json_get_bool(msg, "historical", bval))
+            g_settings.historical = bval;
+        if (json_get_double(msg, "scatter", dval))
+            g_settings.scatter = std::clamp(static_cast<float>(dval), 0.0f, 1.0f);
+        if (json_get_double(msg, "cell_blend", dval))
+            g_settings.cell_blend = std::clamp(static_cast<float>(dval), 0.0f, 1.0f);
+        if (json_get_double(msg, "grid_smooth", dval))
+            g_settings.grid_smooth = std::clamp(static_cast<float>(dval), 0.0f, 1.0f);
+        if (json_get_double(msg, "cloud_structure", dval))
+            g_settings.cloud_structure = std::clamp(static_cast<float>(dval), 0.0f, 1.0f);
+        if (json_get_double(msg, "vert_bleed", dval))
+            g_settings.vert_bleed = std::clamp(static_cast<float>(dval), 0.0f, 1.0f);
+        if (json_get_string(msg, "simbrief_user", sval))
+            g_settings.simbrief_user = sval.substr(0, 63);
+
+        cswx::save_settings_ini(g_settings);
+        g_ipc.write_settings(g_settings);
+        if (auto *st = g_ipc.ptr())
+        {
+            g_last_seq = st->settings_seq;
+            post_json_to_ui(build_telemetry_json(st, true));
+        }
+        sync_map_wx_config();
+        {
+            const std::lock_guard lk(g_vp_mutex);
+            g_last_vp_req.provider = static_cast<int>(g_settings.provider);
+            g_last_vp_req.icon_eu = g_settings.icon_eu;
+        }
+        push_viewport_wx(true);
+        push_route_wx(true);
+    }
+    else if (cmd == "request_map_wx")
+    {
+        double w = -180, s = -85, e = 180, n = 85, z = 2.0;
+        json_get_double(msg, "west", w);
+        json_get_double(msg, "south", s);
+        json_get_double(msg, "east", e);
+        json_get_double(msg, "north", n);
+        json_get_double(msg, "zoom", z);
+        {
+            const std::lock_guard lk(g_vp_mutex);
+            g_last_vp_req.west = w;
+            g_last_vp_req.south = s;
+            g_last_vp_req.east = e;
+            g_last_vp_req.north = n;
+            g_last_vp_req.zoom = z;
+            g_last_vp_req.provider = static_cast<int>(g_settings.provider);
+            g_last_vp_req.icon_eu = g_settings.icon_eu;
+            g_has_vp_req = true;
+        }
+        sync_map_wx_config();
+        push_viewport_wx(true);
+    }
+    else if (cmd == "request_route")
+    {
+        std::vector<float> lats, lons;
+        if (json_get_float_array(msg, "lats", lats) && json_get_float_array(msg, "lons", lons) && !lats.empty() &&
+            lats.size() == lons.size())
+        {
+            {
+                const std::lock_guard lk(g_vp_mutex);
+                g_route_lats = std::move(lats);
+                g_route_lons = std::move(lons);
+            }
+            push_route_wx(true);
+        }
+    }
+    else if (cmd == "fetch_simbrief")
+    {
+        std::string user;
+        if (json_get_string(msg, "user", user))
+        {
+            g_settings.simbrief_user = user.substr(0, 63);
+            cswx::save_settings_ini(g_settings);
+            g_ipc.write_settings(g_settings);
+            if (auto *st = g_ipc.ptr())
+                g_last_seq = st->settings_seq;
+        }
+        start_simbrief_fetch(g_settings.simbrief_user);
+    }
+    else if (cmd == "clear_simbrief")
+    {
+        std::error_code ec;
+        std::filesystem::remove(simbrief_cache_path(), ec);
+    }
+    else if (cmd == "open_logs")
+    {
+        const auto dir = cswx::data_dir();
+        ShellExecuteW(g_hwnd, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+}
+
+std::filesystem::path find_ui_dir()
+{
+    wchar_t exe_buf[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+    std::filesystem::path exe_dir = std::filesystem::path(exe_buf).parent_path();
+    if (std::filesystem::exists(exe_dir / "ui" / "index.html"))
+        return exe_dir / "ui";
+    if (std::filesystem::exists(exe_dir.parent_path() / "ui" / "index.html"))
+        return exe_dir.parent_path() / "ui";
+    return exe_dir / "ui";
+}
+
+template <typename Interface>
+class ComCallback : public Interface
+{
+public:
+    virtual ~ComCallback() = default;
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&refs_)); }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        const ULONG c = static_cast<ULONG>(InterlockedDecrement(&refs_));
+        if (c == 0)
+            delete this;
+        return c;
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override
+    {
+        if (!ppv)
+            return E_POINTER;
+        if (riid == IID_IUnknown || riid == __uuidof(Interface))
+        {
+            *ppv = static_cast<Interface *>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+private:
+    LONG refs_ = 1;
+};
+
+class WebMsgHandler : public ComCallback<ICoreWebView2WebMessageReceivedEventHandler>
+{
+public:
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2 *, ICoreWebView2WebMessageReceivedEventArgs *args) override
+    {
+        LPWSTR raw = nullptr;
+        if (SUCCEEDED(args->get_WebMessageAsJson(&raw)) && raw)
+        {
+            handle_ui_message(wide_to_utf8(raw));
+            CoTaskMemFree(raw);
+        }
+        return S_OK;
+    }
+};
+
+class ControllerCompletedHandler : public ComCallback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>
+{
+public:
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT result, ICoreWebView2Controller *controller) override
+    {
+        if (FAILED(result) || !controller)
+            return S_OK;
+        g_controller = controller;
+        g_controller->AddRef();
+        g_controller->get_CoreWebView2(&g_webview);
+
+        RECT rc = {};
+        GetClientRect(g_hwnd, &rc);
+        g_controller->put_Bounds(rc);
+
+        if (g_webview)
+        {
+            ICoreWebView2Settings *wv_settings = nullptr;
+            if (SUCCEEDED(g_webview->get_Settings(&wv_settings)) && wv_settings)
+            {
+                wv_settings->put_AreDefaultContextMenusEnabled(FALSE);
+                wv_settings->put_IsStatusBarEnabled(FALSE);
+                wv_settings->put_IsZoomControlEnabled(FALSE);
+                wv_settings->Release();
+            }
+
+            ICoreWebView2_3 *wv3 = nullptr;
+            if (SUCCEEDED(g_webview->QueryInterface(__uuidof(ICoreWebView2_3), reinterpret_cast<void **>(&wv3))) &&
+                wv3)
+            {
+                const auto ui_dir = find_ui_dir();
+                wv3->SetVirtualHostNameToFolderMapping(L"clearstream.local", ui_dir.c_str(),
+                                                       COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+                wv3->Release();
+            }
+
+            EventRegistrationToken tok = {};
+            auto *mh = new WebMsgHandler();
+            g_webview->add_WebMessageReceived(mh, &tok);
+            mh->Release();
+
+            g_webview->Navigate(L"https://clearstream.local/index.html");
+        }
+        return S_OK;
+    }
+};
+
+class EnvCompletedHandler : public ComCallback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>
+{
+public:
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT result, ICoreWebView2Environment *env) override
+    {
+        if (FAILED(result) || !env)
+        {
+            MessageBoxW(g_hwnd,
+                        L"Microsoft Edge WebView2 Runtime could not be initialized.",
+                        L"ClearStream WX", MB_OK | MB_ICONERROR);
+            return S_OK;
+        }
+        auto *ch = new ControllerCompletedHandler();
+        env->CreateCoreWebView2Controller(g_hwnd, ch);
+        ch->Release();
+        return S_OK;
+    }
+};
 
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg)
     {
-    case WM_CREATE:
-    {
-        g_font = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-        g_bold_font = CreateFontW(-16, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                                  CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-
-        int y = 16;
-        add_ctrl(hwnd, L"STATIC", L"ClearStream WX v0.2.0 — Live Weather Controller", SS_LEFT, 18, y, 440, 24, 0, g_bold_font);
-        y += 30;
-        add_ctrl(hwnd, L"STATIC", L"Initializing...", SS_LEFT, 18, y, 440, 38, ID_LBL_STATUS);
-        y += 46;
-
-        add_ctrl(hwnd, L"BUTTON", L"Enable Dynamic Cloud & Precipitation Injection", BS_AUTOCHECKBOX, 18, y, 420, 24,
-                 ID_CHK_DYNAMIC, g_bold_font);
-        y += 32;
-
-        add_ctrl(hwnd, L"STATIC", L"Weather provider:", SS_LEFT, 18, y + 3, 140, 22, 0);
-        HWND cmb = add_ctrl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 170, y, 280, 120, ID_CMB_PROVIDER);
-        SendMessageW(cmb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"NOAA GFS (0.25° Global)"));
-        SendMessageW(cmb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"DWD ICON (~13 km Global)"));
-        y += 32;
-
-        add_ctrl(hwnd, L"BUTTON", L"Use ICON-EU (0.0625°) in Europe", BS_AUTOCHECKBOX, 36, y, 380, 22, ID_CHK_ICON_EU);
-        y += 26;
-        add_ctrl(hwnd, L"BUTTON", L"Inject Snow Cover from ICON (Experimental)", BS_AUTOCHECKBOX, 36, y, 380, 22,
-                 ID_CHK_ICON_SNOW);
-        y += 28;
-        add_ctrl(hwnd, L"BUTTON", L"Persistent Ground Wetness & Drying (Experimental)", BS_AUTOCHECKBOX, 18, y, 420, 22,
-                 ID_CHK_WETNESS);
-        y += 28;
-        add_ctrl(hwnd, L"BUTTON", L"24h Historical Weather (follow sim UTC clock)", BS_AUTOCHECKBOX, 18, y, 420, 22,
-                 ID_CHK_HISTORICAL);
-        y += 36;
-
-        auto add_slider = [&](const wchar_t *label, int sld_id, int lbl_id) {
-            add_ctrl(hwnd, L"STATIC", label, SS_LEFT, 18, y + 4, 130, 22, 0);
-            HWND sld = add_ctrl(hwnd, TRACKBAR_CLASSW, L"", TBS_AUTOTICKS | TBS_HORZ, 155, y, 245, 28, sld_id);
-            SendMessageW(sld, TBM_SETRANGE, TRUE, MAKELONG(0, 100));
-            SendMessageW(sld, TBM_SETTICFREQ, 25, 0);
-            add_ctrl(hwnd, L"STATIC", L"0 %", SS_RIGHT, 405, y + 4, 48, 22, lbl_id);
-            y += 34;
-        };
-        add_slider(L"Cloud scatter:", ID_SLD_SCATTER, ID_LBL_SCATTER);
-        add_slider(L"Cell blending:", ID_SLD_BLEND, ID_LBL_BLEND);
-        add_slider(L"Grid smoothing:", ID_SLD_SMOOTH, ID_LBL_SMOOTH);
-        add_slider(L"Cloud structure:", ID_SLD_STRUCTURE, ID_LBL_STRUCTURE);
-        add_slider(L"Vertical bleed:", ID_SLD_VBLEED, ID_LBL_VBLEED);
-
-        y += 8;
-        add_ctrl(hwnd, L"BUTTON", L"Reset Defaults", BS_PUSHBUTTON, 18, y, 130, 28, ID_BTN_RESET);
-        add_ctrl(hwnd, L"BUTTON", L"Open Logs & Config Folder", BS_PUSHBUTTON, 160, y, 190, 28, ID_BTN_DATA_DIR);
-        y += 38;
-        add_ctrl(hwnd, L"STATIC", L"Idle", SS_LEFT | SS_PATHELLIPSIS, 18, y, 440, 22, ID_LBL_LOG);
-
-        sync_ui_from_settings(hwnd);
-        update_telemetry(hwnd);
-        SetTimer(hwnd, ID_TIMER_POLL, 250, nullptr);
-        return 0;
-    }
-    case WM_COMMAND:
-    {
-        const int id = LOWORD(wp);
-        const int code = HIWORD(wp);
-        if (id == ID_CHK_DYNAMIC && code == BN_CLICKED)
+    case WM_SIZE:
+        if (g_controller)
         {
-            g_settings.dynamic_clouds = (SendDlgItemMessageW(hwnd, id, BM_GETCHECK, 0, 0) == BST_CHECKED);
-            push_settings();
-            sync_ui_from_settings(hwnd);
-        }
-        else if (id == ID_CMB_PROVIDER && code == CBN_SELCHANGE)
-        {
-            const LRESULT sel = SendDlgItemMessageW(hwnd, id, CB_GETCURSEL, 0, 0);
-            g_settings.provider = (sel == 1) ? cswx::Provider::DwdIcon : cswx::Provider::NoaaGfs;
-            push_settings();
-            sync_ui_from_settings(hwnd);
-        }
-        else if (id == ID_CHK_ICON_EU && code == BN_CLICKED)
-        {
-            g_settings.icon_eu = (SendDlgItemMessageW(hwnd, id, BM_GETCHECK, 0, 0) == BST_CHECKED);
-            push_settings();
-        }
-        else if (id == ID_CHK_ICON_SNOW && code == BN_CLICKED)
-        {
-            g_settings.inject_snow = (SendDlgItemMessageW(hwnd, id, BM_GETCHECK, 0, 0) == BST_CHECKED);
-            push_settings();
-        }
-        else if (id == ID_CHK_WETNESS && code == BN_CLICKED)
-        {
-            g_settings.persistent_wetness = (SendDlgItemMessageW(hwnd, id, BM_GETCHECK, 0, 0) == BST_CHECKED);
-            push_settings();
-        }
-        else if (id == ID_CHK_HISTORICAL && code == BN_CLICKED)
-        {
-            g_settings.historical = (SendDlgItemMessageW(hwnd, id, BM_GETCHECK, 0, 0) == BST_CHECKED);
-            push_settings();
-        }
-        else if (id == ID_BTN_RESET && code == BN_CLICKED)
-        {
-            g_settings = cswx::WeatherSettings{};
-            push_settings();
-            sync_ui_from_settings(hwnd);
-        }
-        else if (id == ID_BTN_DATA_DIR && code == BN_CLICKED)
-        {
-            const auto dir = cswx::data_dir();
-            ShellExecuteW(hwnd, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            RECT rc = {};
+            GetClientRect(hwnd, &rc);
+            g_controller->put_Bounds(rc);
         }
         return 0;
-    }
-    case WM_HSCROLL:
-    {
-        HWND ctrl = reinterpret_cast<HWND>(lp);
-        const int id = GetDlgCtrlID(ctrl);
-        if (id == ID_SLD_SCATTER || id == ID_SLD_BLEND || id == ID_SLD_SMOOTH || id == ID_SLD_STRUCTURE ||
-            id == ID_SLD_VBLEED)
-        {
-            const int pos = static_cast<int>(SendMessageW(ctrl, TBM_GETPOS, 0, 0));
-            if (id == ID_SLD_SCATTER)
-                g_settings.scatter = pos * 0.01f;
-            else if (id == ID_SLD_BLEND)
-                g_settings.cell_blend = pos * 0.01f;
-            else if (id == ID_SLD_SMOOTH)
-                g_settings.grid_smooth = pos * 0.01f;
-            else if (id == ID_SLD_STRUCTURE)
-                g_settings.cloud_structure = pos * 0.01f;
-            else
-                g_settings.vert_bleed = pos * 0.01f;
-            push_settings();
-            sync_ui_from_settings(hwnd);
-        }
+
+    case WM_GETMINMAXINFO: {
+        auto *mmi = reinterpret_cast<MINMAXINFO *>(lp);
+        mmi->ptMinTrackSize.x = 960;
+        mmi->ptMinTrackSize.y = 620;
         return 0;
     }
+
     case WM_TIMER:
-        if (wp == ID_TIMER_POLL)
-            update_telemetry(hwnd);
+        if (wp == kTimerId)
+        {
+            if (auto *st = g_ipc.ptr())
+            {
+                st->ui_heartbeat_ms = GetTickCount64();
+                bool seq_changed = false;
+                if (st->settings_seq != g_last_seq && st->settings_seq != 0)
+                {
+                    g_settings = g_ipc.read_settings();
+                    g_last_seq = st->settings_seq;
+                    seq_changed = true;
+                }
+                post_json_to_ui(build_telemetry_json(st, seq_changed));
+            }
+            sync_map_wx_config();
+        }
         return 0;
+
+    case kMsgMapWxUpdated:
+        push_viewport_wx(false);
+        push_route_wx(false);
+        return 0;
+
+    case kMsgSimBriefDone: {
+        std::string payload, err;
+        bool ok = false;
+        {
+            const std::lock_guard lock(g_sb_mutex);
+            ok = g_sb_ok;
+            payload = g_sb_result_json;
+            err = g_sb_err;
+        }
+        if (ok && !payload.empty())
+            post_json_to_ui("{\"type\":\"simbrief\",\"ok\":true,\"cached\":false,\"payload\":" + payload + "}");
+        else
+            post_json_to_ui("{\"type\":\"simbrief\",\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+        return 0;
+    }
+
     case WM_DESTROY:
-        KillTimer(hwnd, ID_TIMER_POLL);
-        if (g_font)
-            DeleteObject(g_font);
-        if (g_bold_font)
-            DeleteObject(g_bold_font);
+        KillTimer(hwnd, kTimerId);
+        if (auto *st = g_ipc.ptr())
+            st->ui_heartbeat_ms = 0;
+        if (g_webview)
+        {
+            g_webview->Release();
+            g_webview = nullptr;
+        }
+        if (g_controller)
+        {
+            g_controller->Close();
+            g_controller->Release();
+            g_controller = nullptr;
+        }
         PostQuitMessage(0);
         return 0;
     }
@@ -291,48 +913,71 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow)
 {
-    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES };
-    InitCommonControlsEx(&icc);
-
-    HANDLE addon_mtx = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\ClearStreamWX_AddonLoaded");
-    if (addon_mtx)
-    {
-        CloseHandle(addon_mtx);
-    }
-    else
-    {
-        const auto log_path = cswx::data_dir() / "clearstream.log";
-        if (FILE *lf = _wfsopen(log_path.c_str(), L"w", _SH_DENYNO))
-            fclose(lf);
-    }
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     g_ipc.open();
     g_settings = cswx::load_settings_ini();
-    g_ipc.write_settings(g_settings);
+    if (auto *st = g_ipc.ptr())
+    {
+        st->ui_heartbeat_ms = GetTickCount64();
+        g_ipc.write_settings(g_settings);
+        g_last_seq = st->settings_seq;
+    }
+
+    map_wx::start([]() {
+        if (g_hwnd)
+            PostMessageW(g_hwnd, kMsgMapWxUpdated, 0, 0);
+    });
+    sync_map_wx_config();
+
+    HICON hIconBig = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(kAppIconId), IMAGE_ICON,
+                                                   GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0));
+    HICON hIconSm = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(kAppIconId), IMAGE_ICON,
+                                                  GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
 
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = hInst;
+    wc.hIcon = hIconBig;
+    wc.hIconSm = hIconSm;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
-    wc.lpszClassName = L"ClearStreamWXWindow";
+    wc.hbrBackground = CreateSolidBrush(RGB(11, 18, 28));
+    wc.lpszClassName = kWndClass;
     RegisterClassExW(&wc);
 
-    RECT rc = { 0, 0, 480, 524 };
-    AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
-    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"ClearStream WX v0.2.0",
-                             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT,
-                             rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, hInst, nullptr);
+    g_hwnd = CreateWindowExW(0, kWndClass, L"ClearStream WX v0.2.0",
+                             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                             CW_USEDEFAULT, CW_USEDEFAULT, 1320, 820, nullptr, nullptr, hInst, nullptr);
+    if (hIconBig)
+        SendMessageW(g_hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hIconBig));
+    if (hIconSm)
+        SendMessageW(g_hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hIconSm));
+
+    const BOOL dark = TRUE;
+    DwmSetWindowAttribute(g_hwnd, 20 /*DWMWA_USE_IMMUTABLE_DARK_MODE*/, &dark, sizeof(dark));
+    const COLORREF cap = RGB(11, 18, 28);
+    DwmSetWindowAttribute(g_hwnd, 35 /*DWMWA_CAPTION_COLOR*/, &cap, sizeof(cap));
+
     ShowWindow(g_hwnd, nShow);
     UpdateWindow(g_hwnd);
+    SetTimer(g_hwnd, kTimerId, 150, nullptr);
 
-    MSG msg;
+    const auto user_data = cswx::data_dir() / "WebView2";
+    auto *eh = new EnvCompletedHandler();
+    CreateCoreWebView2EnvironmentWithOptions(nullptr, user_data.c_str(), nullptr, eh);
+    eh->Release();
+
+    MSG msg = {};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0)
     {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+
+    map_wx::stop();
     g_ipc.close();
+    CoUninitialize();
     return 0;
 }
