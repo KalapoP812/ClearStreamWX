@@ -48,6 +48,12 @@ struct GlobalData
     std::vector<float> hgt_m;
     bool has_prate = false;
     std::vector<float> prate_mmh;
+    bool has_vis = false;
+    std::vector<float> vis_m;
+    bool has_rh = false;
+    std::vector<float> rh_2m;
+    bool has_temp = false;
+    std::vector<float> temp_c;
 };
 
 std::mutex g_mutex;
@@ -587,6 +593,9 @@ bool download_gfs_snapshot(int64_t cycle_utc_s, int fcst_hr, GlobalData &out)
     next.tcdc_pct.assign(static_cast<size_t>(kLevels) * kGridPts, 0);
     next.hgt_m.assign(static_cast<size_t>(kLevels) * kGridPts, NAN);
     next.prate_mmh.assign(kGridPts, 0.0f);
+    next.vis_m.assign(kGridPts, 24000.0f);
+    next.rh_2m.assign(kGridPts, 65.0f);
+    next.temp_c.assign(kGridPts, 15.0f);
     std::array<bool, kLevels> got_tcdc = {}, got_hgt = {};
 
     std::vector<uint8_t> msg;
@@ -596,10 +605,13 @@ bool download_gfs_snapshot(int64_t cycle_utc_s, int fcst_hr, GlobalData &out)
         const bool is_tcdc = (e.var == "TCDC");
         const bool is_hgt = (e.var == "HGT");
         const bool is_prate = (e.var == "PRATE" && e.level == "surface");
-        if (!is_tcdc && !is_hgt && !is_prate)
+        const bool is_vis = (e.var == "VIS" && e.level == "surface");
+        const bool is_rh = (e.var == "RH" && e.level == "2 m above ground");
+        const bool is_tmp = (e.var == "TMP" && e.level == "2 m above ground");
+        if (!is_tcdc && !is_hgt && !is_prate && !is_vis && !is_rh && !is_tmp)
             continue;
         int lvl_idx = -1;
-        if (!is_prate)
+        if (!is_prate && !is_vis && !is_rh && !is_tmp)
         {
             for (int j = 0; j < kLevels; ++j)
             {
@@ -627,6 +639,27 @@ bool download_gfs_snapshot(int64_t cycle_utc_s, int fcst_hr, GlobalData &out)
             for (size_t i = 0; i < kGridPts; ++i)
                 next.prate_mmh[i] = std::max(0.0f, grid[i] * 3600.0f);  // kg/m^2/s -> mm/h
             next.has_prate = true;
+            continue;
+        }
+        if (is_vis)
+        {
+            for (size_t i = 0; i < kGridPts; ++i)
+                next.vis_m[i] = std::isfinite(grid[i]) ? std::clamp(grid[i], 50.0f, 50000.0f) : 24000.0f;
+            next.has_vis = true;
+            continue;
+        }
+        if (is_rh)
+        {
+            for (size_t i = 0; i < kGridPts; ++i)
+                next.rh_2m[i] = std::isfinite(grid[i]) ? std::clamp(grid[i], 5.0f, 100.0f) : 65.0f;
+            next.has_rh = true;
+            continue;
+        }
+        if (is_tmp)
+        {
+            for (size_t i = 0; i < kGridPts; ++i)
+                next.temp_c[i] = std::isfinite(grid[i]) ? (grid[i] - 273.15f) : 15.0f;
+            next.has_temp = true;
             continue;
         }
         const size_t off = static_cast<size_t>(lvl_idx) * kGridPts;
@@ -1134,6 +1167,85 @@ bool sample_columns(const float *lats, const float *lons, size_t count, float *o
         dst[kGridSlices] = prate;
         dst[kGridSlices + 1] = 0.0f;
     }
+    return true;
+}
+
+bool query_surface_weather(double lat_deg, double lon_deg, SurfaceWeather &out)
+{
+    out = {};
+    if (!std::isfinite(lat_deg) || !std::isfinite(lon_deg))
+        return false;
+
+    const std::lock_guard lock(g_mutex);
+    if (!g_prev.ready)
+        return false;
+
+    const int64_t target_s = current_target_utc_s();
+    const bool have_pair = g_next.ready && g_next.cycle_utc_s == g_prev.cycle_utc_s &&
+                           g_next.fcst_hr == g_prev.fcst_hr + 1;
+    const double alpha =
+        have_pair
+            ? std::clamp(static_cast<double>(target_s - (g_prev.cycle_utc_s + static_cast<int64_t>(g_prev.fcst_hr) * 3600LL)) /
+                             3600.0,
+                         0.0, 1.0)
+            : 0.0;
+
+    // Bilinear 0.25-deg coordinates for smooth spatial transitions across grid cells
+    const double fy = std::clamp((lat_deg + 90.0) / kStepDeg, 0.0, static_cast<double>(kLatN - 1));
+    double lo_pos = std::fmod(lon_deg, 360.0);
+    if (lo_pos < 0.0)
+        lo_pos += 360.0;
+    const double fx = lo_pos / kStepDeg;
+
+    const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, kLatN - 1);
+    const int y1 = std::min(y0 + 1, kLatN - 1);
+    const double wy = fy - static_cast<double>(y0);
+
+    const int x0 = static_cast<int>(std::floor(fx)) % kLonN;
+    const int x1 = (x0 + 1) % kLonN;
+    const double wx = fx - std::floor(fx);
+
+    const size_t p00 = static_cast<size_t>(y0) * kLonN + static_cast<size_t>(x0);
+    const size_t p10 = static_cast<size_t>(y0) * kLonN + static_cast<size_t>(x1);
+    const size_t p01 = static_cast<size_t>(y1) * kLonN + static_cast<size_t>(x0);
+    const size_t p11 = static_cast<size_t>(y1) * kLonN + static_cast<size_t>(x1);
+
+    auto bilerp_vec = [&](const std::vector<float> &v) -> float {
+        const double a0 = v[p00] + wx * (v[p10] - v[p00]);
+        const double a1 = v[p01] + wx * (v[p11] - v[p01]);
+        return static_cast<float>(a0 + wy * (a1 - a0));
+    };
+    auto sample_f = [&](const std::vector<float> &a, bool ha, const std::vector<float> &b, bool hb, float def) -> float {
+        if (ha && have_pair && hb)
+        {
+            const float va = bilerp_vec(a);
+            const float vb = bilerp_vec(b);
+            return static_cast<float>(va + alpha * (vb - va));
+        }
+        if (have_pair && hb)
+            return bilerp_vec(b);
+        if (ha)
+            return bilerp_vec(a);
+        return def;
+    };
+
+    out.has_vis = g_prev.has_vis || (have_pair && g_next.has_vis);
+    out.vis_m = sample_f(g_prev.vis_m, g_prev.has_vis, g_next.vis_m, g_next.has_vis, 24000.0f);
+    out.rh_pct = sample_f(g_prev.rh_2m, g_prev.has_rh, g_next.rh_2m, g_next.has_rh, 65.0f);
+    out.temp_c = sample_f(g_prev.temp_c, g_prev.has_temp, g_next.temp_c, g_next.has_temp, 15.0f);
+    out.rain_mmh = sample_f(g_prev.prate_mmh, g_prev.has_prate, g_next.prate_mmh, g_next.has_prate, 0.0f);
+
+    // Lowest level (1000 mb) cloud cover as surface fog hint
+    auto sample_low_c = [&](const GlobalData &d) -> float {
+        if (d.tcdc_pct.size() < kGridPts)
+            return 0.0f;
+        const double a0 = d.tcdc_pct[p00] + wx * (static_cast<double>(d.tcdc_pct[p10]) - d.tcdc_pct[p00]);
+        const double a1 = d.tcdc_pct[p01] + wx * (static_cast<double>(d.tcdc_pct[p11]) - d.tcdc_pct[p01]);
+        return static_cast<float>(cover_pct_to_c(a0 + wy * (a1 - a0)));
+    };
+    const float c0 = sample_low_c(g_prev);
+    out.sfc_cloud = have_pair ? static_cast<float>(c0 + alpha * (sample_low_c(g_next) - c0)) : c0;
+    out.valid = true;
     return true;
 }
 } // namespace noaa_gfs

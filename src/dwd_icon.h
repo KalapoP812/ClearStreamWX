@@ -43,6 +43,7 @@ struct SurfaceWeather
     float rh_pct = 65.0f;
     float wind_ms = 3.0f;
     float clct_pct = 50.0f;
+    float sfc_cloud = 0.0f;      // Lowest-layer cloud cover (0..1, ~0..300m AGL) for fog detection
 };
 
 // Query surface precipitation history and current drying weather at (lat_deg, lon_deg, sim_utc_s).

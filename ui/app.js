@@ -33,6 +33,7 @@
       icon_eu: true,
       inject_snow: true,
       persistent_wetness: true,
+      inject_fog: true,
       historical: false,
       scatter: 1.0,
       cell_blend: 0.75,
@@ -1011,6 +1012,7 @@
     document.getElementById("chkIconEu").checked = Boolean(s.icon_eu);
     document.getElementById("chkSnow").checked = Boolean(s.inject_snow);
     document.getElementById("chkWetness").checked = Boolean(s.persistent_wetness);
+    document.getElementById("chkFog").checked = Boolean(s.inject_fog ?? true);
     document.getElementById("chkHistorical").checked = Boolean(s.historical);
     document.getElementById("inpSimbriefUser").value = s.simbrief_user || "";
 
@@ -1101,6 +1103,9 @@
   });
   document.getElementById("chkWetness").addEventListener("change", (e) => {
     pushSettingsPatch({ persistent_wetness: e.target.checked });
+  });
+  document.getElementById("chkFog").addEventListener("change", (e) => {
+    pushSettingsPatch({ inject_fog: e.target.checked });
   });
   document.getElementById("chkHistorical").addEventListener("change", (e) => {
     pushSettingsPatch({ historical: e.target.checked });

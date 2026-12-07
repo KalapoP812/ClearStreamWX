@@ -38,4 +38,18 @@ bool fill_grid_table(double lat_deg, double lon_deg, uint8_t *out, bool apply_sm
 
 // Sample unsmoothed vertical weather columns [31 slices + rain_mmh + 0.0f] for up to count coordinates.
 bool sample_columns(const float *lats, const float *lons, size_t count, float *out_cols);
+
+struct SurfaceWeather
+{
+    bool valid = false;
+    bool has_vis = false;
+    float vis_m = 24000.0f;
+    float rh_pct = 65.0f;
+    float temp_c = 15.0f;
+    float rain_mmh = 0.0f;
+    float sfc_cloud = 0.0f;
+};
+
+// Bilinearly query surface visibility, RH, temperature, rain, and low-level cloud cover at (lat_deg, lon_deg).
+bool query_surface_weather(double lat_deg, double lon_deg, SurfaceWeather &out);
 } // namespace noaa_gfs

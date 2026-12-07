@@ -1729,6 +1729,16 @@ bool query_surface_weather(double lat_deg, double lon_deg, int64_t sim_utc_s, Su
     out.rh_pct = interp_val(g_prev.rh_pct, g_prev.has_surface_met, g_next.rh_pct, g_next.has_surface_met, 65.0f);
     out.wind_ms = interp_val(g_prev.wind_ms, g_prev.has_surface_met, g_next.wind_ms, g_next.has_surface_met, 3.0f);
     out.clct_pct = interp_val(g_prev.clct_pct, g_prev.has_surface_met, g_next.clct_pct, g_next.has_surface_met, 50.0f);
+    auto sample_sfc_cloud = [&](const Snapshot &sn) -> float {
+        if (!sn.ready || sn.clc_slice.size() < sn.npts * 3)
+            return 0.0f;
+        uint8_t best = 0;
+        for (size_t s = 0; s < 3; ++s)
+            best = std::max(best, sn.clc_slice[s * sn.npts + pt]);
+        return std::clamp(static_cast<float>(best) * 0.01f, 0.0f, 1.0f);
+    };
+    const float sc0 = sample_sfc_cloud(g_prev);
+    out.sfc_cloud = have_pair ? static_cast<float>(sc0 + alpha * (sample_sfc_cloud(g_next) - sc0)) : sc0;
     out.has_surface_met = g_prev.has_surface_met || (have_pair && g_next.has_surface_met);
     out.data_seq = g_data_seq.load(std::memory_order_acquire);
     const int64_t prev_t = g_prev.cycle_utc_s + static_cast<int64_t>(g_prev.fcst_hr) * 3600LL;

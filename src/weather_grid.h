@@ -19,7 +19,7 @@ constexpr wchar_t kIpcMappingName[] = L"Local\\ClearStreamWX_IPC_v1";
 constexpr wchar_t kGridIpcMappingName[] = L"Local\\ClearStreamWX_Grid_v1";
 constexpr wchar_t kRouteIpcMappingName[] = L"Local\\ClearStreamWX_Route_v1";
 constexpr uint32_t kIpcMagic = 0x58575343u;  // 'CSWX'
-constexpr uint32_t kIpcVersion = 9;
+constexpr uint32_t kIpcVersion = 10;
 constexpr uint32_t kMaxRouteSamples = 160;
 
 enum class Provider : uint32_t
@@ -35,6 +35,7 @@ struct WeatherSettings
     bool icon_eu = true;
     bool inject_snow = true;
     bool persistent_wetness = true;
+    bool inject_fog = true;
     bool historical = false;
     float scatter = 1.0f;
     float cell_blend = 0.75f;
@@ -56,6 +57,7 @@ struct SharedState
     uint32_t icon_eu;
     uint32_t inject_snow;
     uint32_t persistent_wetness;
+    uint32_t inject_fog;
     uint32_t historical;
     float scatter;
     float cell_blend;

@@ -580,12 +580,13 @@ std::string build_telemetry_json(const cswx::SharedState *st, bool include_setti
         std::snprintf(
             sbuf, sizeof(sbuf),
             ",\"settings\":{\"dynamic_clouds\":%s,\"provider\":%u,\"icon_eu\":%s,\"inject_snow\":%s,"
-            "\"persistent_wetness\":%s,\"historical\":%s,\"scatter\":%.3f,\"cell_blend\":%.3f,"
+            "\"persistent_wetness\":%s,\"inject_fog\":%s,\"historical\":%s,\"scatter\":%.3f,\"cell_blend\":%.3f,"
             "\"grid_smooth\":%.3f,\"cloud_structure\":%.3f,\"vert_bleed\":%.3f,\"map_smooth\":%.3f,"
             "\"simbrief_user\":\"%s\"}",
             g_settings.dynamic_clouds ? "true" : "false", static_cast<unsigned>(g_settings.provider),
             g_settings.icon_eu ? "true" : "false", g_settings.inject_snow ? "true" : "false",
-            g_settings.persistent_wetness ? "true" : "false", g_settings.historical ? "true" : "false",
+            g_settings.persistent_wetness ? "true" : "false", g_settings.inject_fog ? "true" : "false",
+            g_settings.historical ? "true" : "false",
             g_settings.scatter, g_settings.cell_blend, g_settings.grid_smooth, g_settings.cloud_structure,
             g_settings.vert_bleed, g_settings.map_smooth, json_escape(g_settings.simbrief_user).c_str());
         out += sbuf;
@@ -704,6 +705,8 @@ void handle_ui_message(const std::string &msg)
             g_settings.inject_snow = bval;
         if (json_get_bool(msg, "persistent_wetness", bval))
             g_settings.persistent_wetness = bval;
+        if (json_get_bool(msg, "inject_fog", bval))
+            g_settings.inject_fog = bval;
         if (json_get_bool(msg, "historical", bval))
             g_settings.historical = bval;
         if (json_get_double(msg, "scatter", dval))
