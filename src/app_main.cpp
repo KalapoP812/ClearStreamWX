@@ -683,6 +683,8 @@ void handle_ui_message(const std::string &msg)
             post_json_to_ui(build_telemetry_json(nullptr, true));
         }
         push_cached_simbrief_to_ui();
+        if (!g_settings.simbrief_user.empty())
+            start_simbrief_fetch(g_settings.simbrief_user);
         push_viewport_wx(true);
         push_route_wx(true);
         start_update_check(false);
