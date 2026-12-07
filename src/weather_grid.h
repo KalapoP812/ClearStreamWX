@@ -19,7 +19,7 @@ constexpr wchar_t kIpcMappingName[] = L"Local\\ClearStreamWX_IPC_v1";
 constexpr wchar_t kGridIpcMappingName[] = L"Local\\ClearStreamWX_Grid_v1";
 constexpr wchar_t kRouteIpcMappingName[] = L"Local\\ClearStreamWX_Route_v1";
 constexpr uint32_t kIpcMagic = 0x58575343u;  // 'CSWX'
-constexpr uint32_t kIpcVersion = 8;
+constexpr uint32_t kIpcVersion = 9;
 constexpr uint32_t kMaxRouteSamples = 160;
 
 enum class Provider : uint32_t
@@ -41,6 +41,7 @@ struct WeatherSettings
     float grid_smooth = 0.30f;
     float cloud_structure = 1.0f;
     float vert_bleed = 0.0f;
+    float map_smooth = 0.0f;
     std::string simbrief_user;
 };
 
@@ -61,6 +62,7 @@ struct SharedState
     float grid_smooth;
     float cloud_structure;
     float vert_bleed;
+    float map_smooth;
     char simbrief_user[64];
 
     // Telemetry updated by ClearStreamWX.addon64 for the UI & live map

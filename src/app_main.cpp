@@ -36,6 +36,8 @@ namespace
 constexpr UINT kTimerId = 1;
 constexpr UINT kMsgSimBriefDone = WM_APP + 101;
 constexpr UINT kMsgMapWxUpdated = WM_APP + 102;
+constexpr UINT kMsgUpdateDone = WM_APP + 103;
+constexpr char kAppVersion[] = "0.3.0";
 constexpr WORD kAppIconId = 101;
 constexpr wchar_t kWndClass[] = L"ClearStreamWXWebViewClass";
 
@@ -53,6 +55,14 @@ std::string g_sb_result_json;
 bool g_sb_ok = false;
 std::string g_sb_err;
 std::atomic<bool> g_sb_fetching{false};
+
+std::mutex g_upd_mutex;
+std::string g_upd_json;
+std::string g_upd_err;
+bool g_upd_ok = false;
+bool g_upd_manual = false;
+bool g_upd_has_update = false;
+std::atomic<bool> g_upd_fetching{false};
 
 std::mutex g_vp_mutex;
 map_wx::ViewportRequest g_last_vp_req{};
@@ -299,11 +309,12 @@ std::filesystem::path simbrief_cache_path()
     return cswx::data_dir() / "simbrief_cache.json";
 }
 
-bool winhttp_get_utf8(const std::wstring &host, const std::wstring &path, std::string &out_body, std::string &out_err)
+bool winhttp_get_utf8(const std::wstring &host, const std::wstring &path, std::string &out_body, std::string &out_err,
+                      const wchar_t *extra_headers = nullptr)
 {
     out_body.clear();
     out_err.clear();
-    HINTERNET hSess = WinHttpOpen(L"ClearStreamWX/0.2.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+    HINTERNET hSess = WinHttpOpen(L"ClearStreamWX/0.3.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
                                   WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSess)
     {
@@ -328,7 +339,9 @@ bool winhttp_get_utf8(const std::wstring &host, const std::wstring &path, std::s
         return false;
     }
     bool ok = false;
-    if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+    const wchar_t *hdrs = extra_headers ? extra_headers : WINHTTP_NO_ADDITIONAL_HEADERS;
+    const DWORD hdr_len = extra_headers ? static_cast<DWORD>(-1L) : 0;
+    if (WinHttpSendRequest(hReq, hdrs, hdr_len, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
         WinHttpReceiveResponse(hReq, nullptr))
     {
         DWORD status = 0, ssz = sizeof(status);
@@ -443,6 +456,80 @@ void push_cached_simbrief_to_ui()
         post_json_to_ui("{\"type\":\"simbrief\",\"ok\":true,\"cached\":true,\"payload\":" + cached + "}");
 }
 
+std::array<int, 3> parse_semver(const std::string &tag)
+{
+    size_t i = 0;
+    while (i < tag.size() && (tag[i] == 'v' || tag[i] == 'V' || std::isspace(static_cast<unsigned char>(tag[i]))))
+        ++i;
+    std::array<int, 3> parts = { 0, 0, 0 };
+    int idx = 0;
+    while (i < tag.size() && idx < 3)
+    {
+        if (!std::isdigit(static_cast<unsigned char>(tag[i])))
+            break;
+        int val = 0;
+        while (i < tag.size() && std::isdigit(static_cast<unsigned char>(tag[i])))
+        {
+            val = std::min(99999, val * 10 + (tag[i] - '0'));
+            ++i;
+        }
+        parts[idx++] = val;
+        if (i < tag.size() && tag[i] == '.')
+            ++i;
+        else
+            break;
+    }
+    return parts;
+}
+
+bool is_newer_version(const std::string &remote_tag, const std::string &local_ver)
+{
+    const auto r = parse_semver(remote_tag);
+    const auto l = parse_semver(local_ver);
+    for (size_t i = 0; i < 3; ++i)
+    {
+        if (r[i] != l[i])
+            return r[i] > l[i];
+    }
+    return false;
+}
+
+void start_update_check(bool manual)
+{
+    if (g_upd_fetching.exchange(true))
+        return;
+    std::thread([manual]() {
+        std::string body, err;
+        bool ok = winhttp_get_utf8(L"api.github.com", L"/repos/KalapoP812/ClearStreamWX/releases/latest", body, err,
+                                   L"Accept: application/vnd.github+json\r\n");
+        bool has_upd = false;
+        if (ok)
+        {
+            std::string tag;
+            if (body.empty() || body.front() != '{' || !json_get_string(body, "tag_name", tag) || tag.empty())
+            {
+                ok = false;
+                err = "Invalid GitHub release response";
+            }
+            else
+            {
+                has_upd = is_newer_version(tag, kAppVersion);
+            }
+        }
+        {
+            const std::lock_guard lock(g_upd_mutex);
+            g_upd_ok = ok;
+            g_upd_manual = manual;
+            g_upd_has_update = has_upd;
+            g_upd_json = ok ? std::move(body) : std::string();
+            g_upd_err = std::move(err);
+        }
+        g_upd_fetching.store(false);
+        if (g_hwnd)
+            PostMessageW(g_hwnd, kMsgUpdateDone, 0, 0);
+    }).detach();
+}
+
 std::string build_telemetry_json(const cswx::SharedState *st, bool include_settings)
 {
     const bool sim_conn = st && st->sim_connected != 0;
@@ -494,12 +581,13 @@ std::string build_telemetry_json(const cswx::SharedState *st, bool include_setti
             sbuf, sizeof(sbuf),
             ",\"settings\":{\"dynamic_clouds\":%s,\"provider\":%u,\"icon_eu\":%s,\"inject_snow\":%s,"
             "\"persistent_wetness\":%s,\"historical\":%s,\"scatter\":%.3f,\"cell_blend\":%.3f,"
-            "\"grid_smooth\":%.3f,\"cloud_structure\":%.3f,\"vert_bleed\":%.3f,\"simbrief_user\":\"%s\"}",
+            "\"grid_smooth\":%.3f,\"cloud_structure\":%.3f,\"vert_bleed\":%.3f,\"map_smooth\":%.3f,"
+            "\"simbrief_user\":\"%s\"}",
             g_settings.dynamic_clouds ? "true" : "false", static_cast<unsigned>(g_settings.provider),
             g_settings.icon_eu ? "true" : "false", g_settings.inject_snow ? "true" : "false",
             g_settings.persistent_wetness ? "true" : "false", g_settings.historical ? "true" : "false",
             g_settings.scatter, g_settings.cell_blend, g_settings.grid_smooth, g_settings.cloud_structure,
-            g_settings.vert_bleed, json_escape(g_settings.simbrief_user).c_str());
+            g_settings.vert_bleed, g_settings.map_smooth, json_escape(g_settings.simbrief_user).c_str());
         out += sbuf;
     }
     out += "}";
@@ -597,6 +685,7 @@ void handle_ui_message(const std::string &msg)
         push_cached_simbrief_to_ui();
         push_viewport_wx(true);
         push_route_wx(true);
+        start_update_check(false);
     }
     else if (cmd == "set_settings")
     {
@@ -625,6 +714,8 @@ void handle_ui_message(const std::string &msg)
             g_settings.cloud_structure = std::clamp(static_cast<float>(dval), 0.0f, 1.0f);
         if (json_get_double(msg, "vert_bleed", dval))
             g_settings.vert_bleed = std::clamp(static_cast<float>(dval), 0.0f, 1.0f);
+        if (json_get_double(msg, "map_smooth", dval))
+            g_settings.map_smooth = std::clamp(static_cast<float>(dval), 0.0f, 1.0f);
         if (json_get_string(msg, "simbrief_user", sval))
             g_settings.simbrief_user = sval.substr(0, 63);
 
@@ -702,6 +793,20 @@ void handle_ui_message(const std::string &msg)
     {
         const auto dir = cswx::data_dir();
         ShellExecuteW(g_hwnd, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+    else if (cmd == "check_updates")
+    {
+        start_update_check(true);
+    }
+    else if (cmd == "open_url")
+    {
+        std::string url;
+        if (json_get_string(msg, "url", url) &&
+            url.rfind("https://github.com/KalapoP812/ClearStreamWX", 0) == 0)
+        {
+            const std::wstring wurl = utf8_to_wide(url);
+            ShellExecuteW(g_hwnd, L"open", wurl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
     }
 }
 
@@ -889,8 +994,38 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
 
+    case kMsgUpdateDone: {
+        std::string payload, err;
+        bool ok = false, manual = false, has_upd = false;
+        {
+            const std::lock_guard lock(g_upd_mutex);
+            ok = g_upd_ok;
+            manual = g_upd_manual;
+            has_upd = g_upd_has_update;
+            payload = g_upd_json;
+            err = g_upd_err;
+        }
+        if (ok && !payload.empty())
+        {
+            post_json_to_ui(std::string("{\"type\":\"update_info\",\"ok\":true,\"manual\":") +
+                            (manual ? "true" : "false") + ",\"has_update\":" + (has_upd ? "true" : "false") +
+                            ",\"current\":\"" + kAppVersion + "\",\"release\":" + payload + "}");
+        }
+        else
+        {
+            post_json_to_ui(std::string("{\"type\":\"update_info\",\"ok\":false,\"manual\":") +
+                            (manual ? "true" : "false") + ",\"has_update\":false,\"current\":\"" + kAppVersion +
+                            "\",\"error\":\"" + json_escape(err) + "\"}");
+        }
+        return 0;
+    }
+
     case WM_DESTROY:
         KillTimer(hwnd, kTimerId);
+        // Disable dynamic injection & restore stock MSFS weather whenever app closes
+        g_settings.dynamic_clouds = false;
+        cswx::save_settings_ini(g_settings);
+        g_ipc.write_settings(g_settings);
         if (auto *st = g_ipc.ptr())
             st->ui_heartbeat_ms = 0;
         if (g_webview)
@@ -947,7 +1082,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow)
     wc.lpszClassName = kWndClass;
     RegisterClassExW(&wc);
 
-    g_hwnd = CreateWindowExW(0, kWndClass, L"ClearStream WX v0.2.0",
+    g_hwnd = CreateWindowExW(0, kWndClass, L"ClearStream WX v0.3.0",
                              WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                              CW_USEDEFAULT, CW_USEDEFAULT, 1320, 820, nullptr, nullptr, hInst, nullptr);
     if (hIconBig)

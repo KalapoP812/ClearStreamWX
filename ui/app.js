@@ -39,6 +39,7 @@
       grid_smooth: 0.30,
       cloud_structure: 1.0,
       vert_bleed: 0.0,
+      map_smooth: 0.0,
       simbrief_user: ""
     },
 
@@ -303,9 +304,81 @@
     });
   }
 
+  function blurImageDataPremul(imgData, cols, rows, amount) {
+    if (!(amount > 0) || cols < 2 || rows < 2) return;
+    const d = imgData.data;
+    const n = cols * rows;
+    const buf = new Float32Array(n * 4);
+    const tmp = new Float32Array(n * 4);
+    for (let i = 0; i < n; i++) {
+      const o = i * 4;
+      const a = d[o + 3] / 255.0;
+      buf[o + 0] = d[o + 0] * a;
+      buf[o + 1] = d[o + 1] * a;
+      buf[o + 2] = d[o + 2] * a;
+      buf[o + 3] = d[o + 3];
+    }
+
+    const scaled = Math.min(1, Math.max(0, amount)) * 3.0;
+    const passes = Math.max(1, Math.ceil(scaled));
+    for (let p = 0; p < passes; p++) {
+      const wBlend = Math.min(1, scaled - p);
+      // Horizontal pass: buf -> tmp
+      for (let y = 0; y < rows; y++) {
+        const rowOff = y * cols * 4;
+        for (let x = 0; x < cols; x++) {
+          const xl = Math.max(0, x - 1);
+          const xr = Math.min(cols - 1, x + 1);
+          const ol = rowOff + xl * 4;
+          const oc = rowOff + x * 4;
+          const or = rowOff + xr * 4;
+          for (let c = 0; c < 4; c++) {
+            const blurVal = 0.25 * buf[ol + c] + 0.5 * buf[oc + c] + 0.25 * buf[or + c];
+            tmp[oc + c] = buf[oc + c] + (blurVal - buf[oc + c]) * wBlend;
+          }
+        }
+      }
+      // Vertical pass: tmp -> buf
+      for (let y = 0; y < rows; y++) {
+        const yu = Math.max(0, y - 1);
+        const yd = Math.min(rows - 1, y + 1);
+        for (let x = 0; x < cols; x++) {
+          const ou = (yu * cols + x) * 4;
+          const oc = (y * cols + x) * 4;
+          const od = (yd * cols + x) * 4;
+          for (let c = 0; c < 4; c++) {
+            const blurVal = 0.25 * tmp[ou + c] + 0.5 * tmp[oc + c] + 0.25 * tmp[od + c];
+            buf[oc + c] = tmp[oc + c] + (blurVal - tmp[oc + c]) * wBlend;
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < n; i++) {
+      const o = i * 4;
+      const aByte = Math.max(0, Math.min(255, Math.round(buf[o + 3])));
+      d[o + 3] = aByte;
+      if (aByte > 0) {
+        const invA = 255.0 / buf[o + 3];
+        d[o + 0] = Math.max(0, Math.min(255, Math.round(buf[o + 0] * invA)));
+        d[o + 1] = Math.max(0, Math.min(255, Math.round(buf[o + 1] * invA)));
+        d[o + 2] = Math.max(0, Math.min(255, Math.round(buf[o + 2] * invA)));
+      } else {
+        d[o + 0] = 0;
+        d[o + 1] = 0;
+        d[o + 2] = 0;
+      }
+    }
+  }
+
   function renderWeatherLayers() {
     if (!mapLoaded || !state.mapWx) return;
     const { cols, rows, hasSnow, west, south, east, north, floats } = state.mapWx;
+    const mapSmooth = Math.max(0, Math.min(1, Number(state.settings.map_smooth) || 0));
+    const resampling = mapSmooth > 0 ? "linear" : "nearest";
+    for (const lid of ["wx-clouds-layer", "wx-precip-layer", "wx-snow-layer"]) {
+      if (map.getLayer(lid)) map.setPaintProperty(lid, "raster-resampling", resampling);
+    }
     const coords = [
       [west, north],
       [east, north],
@@ -380,6 +453,12 @@
           }
         }
       }
+    }
+
+    if (mapSmooth > 0) {
+      blurImageDataPremul(cImg, cols, rows, mapSmooth);
+      blurImageDataPremul(pImg, cols, rows, mapSmooth);
+      blurImageDataPremul(sImg, cols, rows, mapSmooth);
     }
 
     cCtx.putImageData(cImg, 0, 0);
@@ -623,10 +702,16 @@
     if (state.routeValid && state.routeCols && pts.length > 0) {
       const n = Math.min(pts.length, Math.floor(state.routeCols.length / kStrideFloats));
       const colW = plotW / Math.max(1, n);
+      const snapX = (vx) => Math.round(vx * dpr) / dpr;
+      const snapY = (vy) => Math.round(vy * dpr) / dpr;
+      const minPx = 1 / dpr;
 
       for (let i = 0; i < n; i++) {
         const off = i * kStrideFloats;
-        const x0 = padL + i * colW;
+        const px0 = snapX(padL + i * colW);
+        const px1 = snapX(padL + (i + 1) * colW);
+        const pw = px1 - px0;
+        if (pw <= 0) continue;
         const prate = state.routeCols[off + kWeatherSlices];
 
         // Find lowest active cloud base for precip drop
@@ -645,16 +730,9 @@
             prate > 4.0
               ? `rgba(245, 158, 11, ${alpha})`
               : `rgba(52, 211, 153, ${alpha})`;
-          ctx.fillRect(x0, rainTopY, Math.ceil(colW) + 0.5, yForAlt(0) - rainTopY);
-
-          // Crisp rain streaks inside heavy columns
-          if (i % 4 === 0) {
-            ctx.strokeStyle = `rgba(147, 235, 255, ${Math.min(0.55, 0.18 + prate * 0.05)})`;
-            ctx.beginPath();
-            ctx.moveTo(x0 + colW * 0.45, rainTopY);
-            ctx.lineTo(x0 + colW * 0.25, yForAlt(0));
-            ctx.stroke();
-          }
+          const ry0 = snapY(rainTopY);
+          const ry1 = snapY(yForAlt(0));
+          ctx.fillRect(px0, ry0, pw, Math.max(minPx, ry1 - ry0));
         }
 
         if (state.layers.clouds) {
@@ -663,14 +741,15 @@
             if (cov <= 0.04) continue;
             const [loFt, hiFt] = sliceHeightFt(k);
             if (loFt > maxAlt) continue;
-            const yTop = yForAlt(Math.min(maxAlt, hiFt));
-            const yBot = yForAlt(loFt);
+            const py0 = snapY(yForAlt(Math.min(maxAlt, hiFt)));
+            const py1 = snapY(yForAlt(loFt));
+            const ph = Math.max(minPx, py1 - py0);
             const inBand = sliceInBand(k, state.cloudBand);
             const a = inBand ? Math.min(0.88, 0.16 + cov * 0.72) : Math.min(0.14, cov * 0.12);
             ctx.fillStyle = inBand
               ? `rgba(186, 208, 238, ${a.toFixed(3)})`
               : `rgba(115, 138, 170, ${a.toFixed(3)})`;
-            ctx.fillRect(x0, yTop, Math.ceil(colW) + 0.5, Math.max(1.5, yBot - yTop));
+            ctx.fillRect(px0, py0, pw, ph);
           }
         }
       }
@@ -897,20 +976,22 @@
       }
     }
 
-    // Dynamic injection status card
+    // Dynamic injection status card + header ground water status next to current status
     const injCard = document.getElementById("injectionCard");
     const injBadge = document.getElementById("injBadge");
     const dynLabel = document.getElementById("dynLabel");
     const injWetSub = document.getElementById("injWetSub");
+    const injWetVal = document.getElementById("injWetVal");
     const dynOn = Boolean(state.settings.dynamic_clouds);
+    const wetActive = dynOn && state.settings.persistent_wetness;
     injCard.classList.toggle("active", dynOn);
     injBadge.classList.toggle("on", dynOn);
     injBadge.textContent = dynOn ? (state.hookActive ? "INJECTING" : "ARMED") : "STANDBY";
     dynLabel.textContent = dynOn ? "Active" : "Off";
-    injWetSub.textContent =
-      dynOn && state.settings.persistent_wetness
-        ? `Ground water: ${state.waterMm.toFixed(2)} mm (shader ${state.shaderWetness.toFixed(2)})`
-        : "Weather maps only previewed";
+    injWetSub.classList.toggle("active", wetActive);
+    injWetVal.textContent = wetActive
+      ? `${state.waterMm.toFixed(2)} mm (shader ${state.shaderWetness.toFixed(2)})`
+      : "Standby";
 
     // UTC readout in settings
     const elUtc = document.getElementById("utcReadout");
@@ -943,6 +1024,8 @@
     setSlider("sldSmooth", "valSmooth", s.grid_smooth);
     setSlider("sldStruct", "valStruct", s.cloud_structure);
     setSlider("sldBleed", "valBleed", s.vert_bleed);
+    setSlider("sldMapSmooth", "valMapSmooth", s.map_smooth ?? 0.0);
+    renderWeatherLayers();
   }
 
   function pushSettingsPatch(patch) {
@@ -1037,6 +1120,18 @@
     });
   }
 
+  let mapSmoothTimer = null;
+  document.getElementById("sldMapSmooth").addEventListener("input", (e) => {
+    const pct = Number(e.target.value);
+    document.getElementById("valMapSmooth").textContent = `${pct}%`;
+    state.settings.map_smooth = pct / 100.0;
+    renderWeatherLayers();
+    clearTimeout(mapSmoothTimer);
+    mapSmoothTimer = setTimeout(() => {
+      pushSettingsPatch({ map_smooth: pct / 100.0 });
+    }, 150);
+  });
+
   function triggerSimbriefFetch() {
     const user = document.getElementById("inpSimbriefUser").value.trim();
     document.getElementById("sbSettingsStatus").textContent = "Fetching latest SimBrief OFP...";
@@ -1062,6 +1157,132 @@
   });
   document.getElementById("btnOpenLogs").addEventListener("click", () => {
     postToHost({ cmd: "open_logs" });
+  });
+
+  // ---- Markdown Release Notes Renderer & Update Modal ----
+  function escapeHtml(s) {
+    return String(s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function renderInlineMd(raw) {
+    let s = escapeHtml(raw);
+    s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+    s = s.replace(/\[([^\]]+)\]\((https:\/\/[^\s)]+)\)/g, '<a href="$2" data-ext-url="$2">$1</a>');
+    return s;
+  }
+
+  function renderMarkdown(md) {
+    const lines = String(md || "").replace(/\r\n?/g, "\n").split("\n");
+    const out = [];
+    let inList = null; // "ul" | "ol"
+    let inPre = false;
+    let preLines = [];
+    const closeList = () => {
+      if (inList) {
+        out.push(`</${inList}>`);
+        inList = null;
+      }
+    };
+
+    for (const line of lines) {
+      if (line.trim().startsWith("```")) {
+        closeList();
+        if (!inPre) {
+          inPre = true;
+          preLines = [];
+        } else {
+          out.push(`<pre><code>${escapeHtml(preLines.join("\n"))}</code></pre>`);
+          inPre = false;
+        }
+        continue;
+      }
+      if (inPre) {
+        preLines.push(line);
+        continue;
+      }
+      const trimmed = line.trim();
+      if (!trimmed) {
+        closeList();
+        continue;
+      }
+      if (/^---+$/.test(trimmed)) {
+        closeList();
+        out.push("<hr />");
+        continue;
+      }
+      const h = trimmed.match(/^(#{1,3})\s+(.*)$/);
+      if (h) {
+        closeList();
+        const lvl = h[1].length;
+        out.push(`<h${lvl}>${renderInlineMd(h[2])}</h${lvl}>`);
+        continue;
+      }
+      const bq = trimmed.match(/^>\s?(.*)$/);
+      if (bq) {
+        closeList();
+        out.push(`<blockquote>${renderInlineMd(bq[1])}</blockquote>`);
+        continue;
+      }
+      const ul = trimmed.match(/^[-*+]\s+(.*)$/);
+      if (ul) {
+        if (inList !== "ul") {
+          closeList();
+          inList = "ul";
+          out.push("<ul>");
+        }
+        out.push(`<li>${renderInlineMd(ul[1])}</li>`);
+        continue;
+      }
+      const ol = trimmed.match(/^\d+\.\s+(.*)$/);
+      if (ol) {
+        if (inList !== "ol") {
+          closeList();
+          inList = "ol";
+          out.push("<ol>");
+        }
+        out.push(`<li>${renderInlineMd(ol[1])}</li>`);
+        continue;
+      }
+      closeList();
+      out.push(`<p>${renderInlineMd(trimmed)}</p>`);
+    }
+    if (inPre) out.push(`<pre><code>${escapeHtml(preLines.join("\n"))}</code></pre>`);
+    closeList();
+    return out.join("\n");
+  }
+
+  const updateModal = document.getElementById("updateModal");
+  const updateCheckText = document.getElementById("updateCheckText");
+  let latestReleaseUrl = "https://github.com/KalapoP812/ClearStreamWX/releases/latest";
+
+  document.getElementById("btnCheckUpdates").addEventListener("click", () => {
+    updateCheckText.textContent = "Checking GitHub...";
+    postToHost({ cmd: "check_updates" });
+  });
+  document.getElementById("btnCloseUpdate").addEventListener("click", () => {
+    updateModal.hidden = true;
+  });
+  document.getElementById("btnDismissUpdate").addEventListener("click", () => {
+    updateModal.hidden = true;
+  });
+  updateModal.addEventListener("click", (e) => {
+    if (e.target === updateModal) updateModal.hidden = true;
+  });
+  document.getElementById("btnOpenRelease").addEventListener("click", () => {
+    postToHost({ cmd: "open_url", url: latestReleaseUrl });
+  });
+  document.getElementById("updBody").addEventListener("click", (e) => {
+    const a = e.target.closest("a[data-ext-url]");
+    if (a) {
+      e.preventDefault();
+      postToHost({ cmd: "open_url", url: a.getAttribute("data-ext-url") });
+    }
   });
 
   // Host Message Receiver
@@ -1132,6 +1353,26 @@
         } else {
           document.getElementById("sbSettingsStatus").textContent = msg.error || "Failed to fetch SimBrief OFP.";
           document.getElementById("sbMiniMeta").textContent = msg.error || "Fetch failed";
+        }
+      } else if (msg.type === "update_info") {
+        const cur = msg.current || "0.1.3";
+        if (msg.ok && msg.release) {
+          const rel = msg.release;
+          const tag = rel.tag_name || "";
+          latestReleaseUrl = rel.html_url || "https://github.com/KalapoP812/ClearStreamWX/releases/latest";
+          if (msg.has_update) {
+            document.getElementById("updBadge").textContent = `v${cur} → ${tag}`;
+            document.getElementById("updSubTitle").textContent = rel.name || `ClearStream WX ${tag}`;
+            document.getElementById("updBody").innerHTML = renderMarkdown(rel.body || "No release notes provided.");
+            updateCheckText.textContent = `Update available: ${tag}`;
+            updateModal.hidden = false;
+          } else if (msg.manual) {
+            updateCheckText.textContent = `Up to date (v${cur})`;
+          } else {
+            updateCheckText.textContent = "";
+          }
+        } else if (msg.manual) {
+          updateCheckText.textContent = msg.error || "Update check failed";
         }
       }
     });

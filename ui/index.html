@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ClearStream WX v0.2.0</title>
+  <title>ClearStream WX v0.3.0</title>
   <link rel="icon" type="image/png" href="logo.png" />
   <link rel="stylesheet" href="maplibre-gl.css" />
   <link rel="stylesheet" href="styles.css" />
@@ -24,6 +24,11 @@
             <div class="status-main" id="statusMain">DISCONNECTED</div>
             <div class="status-sub" id="statusSub">Waiting for MSFS 2024...</div>
           </div>
+        </div>
+
+        <div class="wet-status-inline" id="injWetSub">
+          <div class="wet-label">GROUND WATER</div>
+          <div class="wet-val" id="injWetVal">Standby</div>
         </div>
       </div>
 
@@ -75,7 +80,6 @@
               <span class="slider"></span>
             </span>
           </label>
-          <div class="injection-sub" id="injWetSub">Ground wetness idle</div>
         </section>
 
         <!-- 2. Weather Layers + Cloud Band Filter -->
@@ -127,6 +131,12 @@
               <span class="slider"></span>
             </span>
           </label>
+
+          <div class="map-smooth-row">
+            <label for="sldMapSmooth">Map Smoothing</label>
+            <span class="slider-val" id="valMapSmooth">0%</span>
+            <input type="range" id="sldMapSmooth" min="0" max="100" value="0" />
+          </div>
         </section>
 
         <!-- 3. Source Provider -->
@@ -283,8 +293,35 @@
       </div>
 
       <div class="modal-footer">
-        <button type="button" class="btn-secondary" id="btnOpenLogs">Open Logs &amp; Config Folder</button>
-        <span class="version-tag">ClearStream WX v0.2.0</span>
+        <div class="modal-footer-actions">
+          <button type="button" class="btn-secondary" id="btnOpenLogs">Open Logs &amp; Config Folder</button>
+          <button type="button" class="btn-secondary" id="btnCheckUpdates">Check for Updates</button>
+          <span class="update-status-inline" id="updateCheckText"></span>
+        </div>
+        <span class="version-tag" id="appVersionTag">ClearStream WX v0.3.0</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Update Available Modal (Markdown Release Notes) -->
+  <div class="modal-backdrop" id="updateModal" hidden>
+    <div class="modal-panel update-modal-panel" role="dialog" aria-modal="true" aria-labelledby="updHeading">
+      <div class="modal-header">
+        <div>
+          <div class="update-ver-row">
+            <h2 id="updHeading">Update Available</h2>
+            <span class="update-badge" id="updBadge">v0.1.3 → v0.2.0</span>
+          </div>
+          <p class="modal-sub" id="updSubTitle">A newer ClearStream WX release is available on GitHub</p>
+        </div>
+        <button type="button" class="btn-close" id="btnCloseUpdate" aria-label="Close update dialog">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="markdown-body" id="updBody"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn-secondary" id="btnDismissUpdate">Later</button>
+        <button type="button" class="btn-primary" id="btnOpenRelease">Open Release on GitHub</button>
       </div>
     </div>
   </div>

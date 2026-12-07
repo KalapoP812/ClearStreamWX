@@ -65,23 +65,24 @@ inline float compute_drying_rate_mmh(double lat_deg, double lon_deg, int64_t utc
     const float es = 6.112f * std::exp((17.67f * tc) / (tc + 243.5f));
     const float vpd = es * std::max(0.0f, 1.0f - rh * 0.01f);
 
-    // Aerodynamic drying from vapor deficit + wind ventilation
-    const float e_aero = 0.032f * vpd * (1.0f + 0.35f * std::min(ws, 20.0f));
+    // Aerodynamic drying from vapor deficit + wind ventilation (calibrated for asphalt/concrete pavement)
+    const float e_aero = 0.011f * vpd * (1.0f + 0.25f * std::min(ws, 20.0f));
 
     // Surface solar heating attenuated by cloud cover
     const double sin_el = solar_elevation_sin(lat_deg, lon_deg, utc_s);
     const float i0 = static_cast<float>(std::max(0.0, 990.0 * sin_el - 30.0));
     const float cc = clc * 0.01f;
     const float r_sun = i0 * (1.0f - 0.75f * cc * cc * cc);
-    const float t_rad_scale = std::clamp((tc + 10.0f) / 35.0f, 0.15f, 1.4f);
-    const float e_rad = 0.0014f * r_sun * t_rad_scale;
+    const float t_rad_scale = std::clamp((tc + 10.0f) / 35.0f, 0.15f, 1.35f);
+    const float e_rad = 0.00065f * r_sun * t_rad_scale;
 
-    // Below freezing, evaporation slows sharply
+    // Below freezing, evaporation slows sharply; cap maximum realistic pavement drying rate
     const float freeze_damp = std::clamp((tc + 2.0f) / 4.0f, 0.12f, 1.0f);
-    return std::max(0.025f, (e_aero + e_rad) * freeze_damp);
+    return std::clamp((e_aero + e_rad) * freeze_damp, 0.015f, 1.25f);
 }
 
-// Integrate 1 hour (or fractional dt_hours) of pavement moisture bucket with slow runoff above capacity.
+// Integrate 1 hour (or fractional dt_hours) of pavement moisture bucket with slow runoff above capacity
+// and slower thin-film pore evaporation as pavement transitions from damp to dry.
 inline float step_wetness_bucket(float water_mm, float rain_mmh, float drying_mmh, double dt_hours)
 {
     if (!(dt_hours > 0.0))
@@ -93,8 +94,9 @@ inline float step_wetness_bucket(float water_mm, float rain_mmh, float drying_mm
     double w = std::clamp(static_cast<double>(water_mm), 0.0, 4.0);
     for (int i = 0; i < steps; ++i)
     {
-        const double runoff = (w > 2.6) ? (0.4 * (w - 2.6)) : 0.0;
-        w += (static_cast<double>(rain_mmh) - static_cast<double>(drying_mmh) - runoff) * sub_h;
+        const double runoff = (w > 2.6) ? (0.35 * (w - 2.6)) : 0.0;
+        const double film_factor = (w < 0.6) ? (0.45 + 0.55 * (w / 0.6)) : 1.0;
+        w += (static_cast<double>(rain_mmh) - static_cast<double>(drying_mmh) * film_factor - runoff) * sub_h;
         w = std::clamp(w, 0.0, 4.0);
     }
     return static_cast<float>(w);
@@ -153,8 +155,8 @@ public:
             compute_drying_rate_mmh(lat_deg, lon_deg, sim_utc_s, in.temp_c, in.rh_pct, in.wind_ms, in.clct_pct);
 
         const bool geo_jump = initialized_ && (!std::isfinite(last_lat_) || !std::isfinite(lat_deg) ||
-                                               std::abs(lat_deg - last_lat_) > 0.15 ||
-                                               std::abs(lon_deg - last_lon_) > 0.15);
+                                               std::abs(lat_deg - last_lat_) > 0.35 ||
+                                               std::abs(lon_deg - last_lon_) > 0.35);
         const bool time_jump = initialized_ && sim_utc_s > 0 && last_utc_s_ > 0 &&
                                (sim_utc_s < last_utc_s_ - 5LL || sim_utc_s - last_utc_s_ > 90LL);
 
@@ -191,9 +193,11 @@ public:
             }
 
             double dt_hours = 0.0;
-            if (sim_utc_s > 0 && last_utc_s_ > 0 && sim_utc_s > last_utc_s_)
+            if (sim_utc_s > 0 && last_utc_s_ > 0)
             {
-                dt_hours = static_cast<double>(sim_utc_s - last_utc_s_) / 3600.0;
+                // Only advance when sim clock actually ticks (avoid double-counting wall_s between 1s SimConnect ticks)
+                if (sim_utc_s > last_utc_s_)
+                    dt_hours = static_cast<double>(sim_utc_s - last_utc_s_) / 3600.0;
             }
             else if (wall_s > last_wall_s_)
             {
@@ -201,13 +205,13 @@ public:
             }
             water_mm_ = step_wetness_bucket(water_mm_, std::max(0.0f, in.rain_now_mmh), e_dry, dt_hours);
 
-            // Gently sync with upstream NWP history if flying horizontally into a wet/dry airmass
+            // Gently sync with upstream NWP history if flying horizontally into a wetter airmass
             if (in.have_past_rain && dt_hours > 0.0)
             {
                 const float hist_w = reconstruct_wetness_from_history(lat_deg, lon_deg, sim_utc_s, in);
                 if (hist_w > water_mm_)
                 {
-                    const float alpha = static_cast<float>(std::clamp(dt_hours * 2.0, 0.0, 0.25));
+                    const float alpha = static_cast<float>(std::clamp(dt_hours * 1.5, 0.0, 0.15));
                     water_mm_ += (hist_w - water_mm_) * alpha;
                 }
             }

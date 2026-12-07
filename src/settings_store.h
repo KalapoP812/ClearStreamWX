@@ -96,6 +96,8 @@ inline WeatherSettings load_settings_ini()
                 s.cloud_structure = std::clamp(f, 0.0f, 1.0f);
             else if (key == "vert_bleed")
                 s.vert_bleed = std::clamp(f, 0.0f, 1.0f);
+            else if (key == "map_smooth")
+                s.map_smooth = std::clamp(f, 0.0f, 1.0f);
         }
         catch (...)
         {
@@ -121,6 +123,7 @@ inline bool save_settings_ini(const WeatherSettings &s)
     out << "grid_smooth = " << s.grid_smooth << "\n";
     out << "cloud_structure = " << s.cloud_structure << "\n";
     out << "vert_bleed = " << s.vert_bleed << "\n";
+    out << "map_smooth = " << s.map_smooth << "\n";
     out << "simbrief_user = " << s.simbrief_user << "\n";
     return out.good();
 }
@@ -193,6 +196,7 @@ public:
         view_->grid_smooth = s.grid_smooth;
         view_->cloud_structure = s.cloud_structure;
         view_->vert_bleed = s.vert_bleed;
+        view_->map_smooth = s.map_smooth;
         std::memset(view_->simbrief_user, 0, sizeof(view_->simbrief_user));
         std::snprintf(view_->simbrief_user, sizeof(view_->simbrief_user), "%s", s.simbrief_user.c_str());
         view_->settings_seq = seq_override ? seq_override : (view_->settings_seq + 1);
@@ -214,6 +218,7 @@ public:
         s.grid_smooth = std::clamp(view_->grid_smooth, 0.0f, 1.0f);
         s.cloud_structure = std::clamp(view_->cloud_structure, 0.0f, 1.0f);
         s.vert_bleed = std::clamp(view_->vert_bleed, 0.0f, 1.0f);
+        s.map_smooth = std::clamp(view_->map_smooth, 0.0f, 1.0f);
         char sb[64] = {};
         std::memcpy(sb, view_->simbrief_user, 63);
         s.simbrief_user = sb;

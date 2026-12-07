@@ -625,25 +625,34 @@ struct GfsGlobalSnap
 };
 
 // ---- Cached ICON Coordinates & Snapshots ----
+constexpr int kIconVertN = 18;
+constexpr int kIconEuVertLvls[kIconVertN] = { 72, 69, 66, 63, 60, 56, 52, 48, 44, 40, 36, 32, 28, 25, 22, 19, 16, 14 };
+constexpr int kIconGlVertLvls[kIconVertN] = { 118, 115, 112, 108, 104, 100, 96, 92, 88, 84, 80, 76, 72, 68, 64, 61, 58, 55 };
+
 struct IconGridCoords
 {
     bool ready = false;
+    bool hhl_ready = false;
     size_t npts = 0;
     std::vector<float> ux, uy, uz;
     static constexpr int kLonN = 1440;
     static constexpr int kLatN = 720;
     std::vector<uint32_t> offsets;
     std::vector<uint32_t> cells;
+    std::array<std::vector<uint16_t>, kIconVertN> hhl_m;
 };
 
 struct IconSnap
 {
     bool ready = false;
     bool is_eu = false;
+    bool has_vert = false;
     int64_t cycle_utc_s = 0;
     int fcst_hr = 0;
+    std::string run_tag;
     size_t npts = 0;
     std::vector<float> low, med, high, total, prate, snow;
+    std::array<std::vector<uint8_t>, kIconVertN> clc_lvl;
 };
 
 std::mutex g_mutex;
@@ -1070,6 +1079,7 @@ bool fetch_icon_surface(HINTERNET hSess, bool eu, int64_t target_s, IconSnap &ou
     next.is_eu = eu;
     next.cycle_utc_s = cyc;
     next.fcst_hr = hr;
+    next.run_tag = run_tag;
     next.npts = coords.npts;
 
     std::vector<float> tmp;
@@ -1120,9 +1130,189 @@ bool fetch_icon_surface(HINTERNET hSess, bool eu, int64_t target_s, IconSnap &ou
     return true;
 }
 
+bool ensure_icon_hhl(HINTERNET hSess, bool eu, const std::string &run_tag, IconGridCoords &coords)
+{
+    if (coords.hhl_ready)
+        return true;
+    if (!coords.ready || coords.npts == 0 || run_tag.empty())
+        return false;
+
+    const auto cache_path = cswx::data_dir() / (eu ? "map_eu_hhl_v1.bin" : "map_gl_hhl_v1.bin");
+    {
+        std::ifstream in(cache_path, std::ios::binary);
+        if (in.is_open())
+        {
+            uint32_t hdr[3] = {};
+            in.read(reinterpret_cast<char *>(hdr), 12);
+            if (hdr[0] == kMapMagic && hdr[1] == coords.npts && hdr[2] == static_cast<uint32_t>(kIconVertN))
+            {
+                std::array<std::vector<uint16_t>, kIconVertN> loaded{};
+                bool ok = true;
+                for (int l = 0; l < kIconVertN; ++l)
+                {
+                    loaded[l].resize(coords.npts);
+                    in.read(reinterpret_cast<char *>(loaded[l].data()),
+                            static_cast<std::streamsize>(coords.npts * sizeof(uint16_t)));
+                    if (!in.good())
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok)
+                {
+                    const std::lock_guard lk(g_mutex);
+                    coords.hhl_m = std::move(loaded);
+                    coords.hhl_ready = true;
+                    return true;
+                }
+            }
+        }
+    }
+
+    const std::string mod = eu ? "icon-eu" : "icon";
+    const int *lvls = eu ? kIconEuVertLvls : kIconGlVertLvls;
+    std::array<std::vector<uint16_t>, kIconVertN> dl{};
+    std::atomic<int> next_idx{0};
+    std::atomic<int> ok_cnt{0};
+
+    std::vector<std::thread> pool;
+    for (int t = 0; t < 6; ++t)
+    {
+        pool.emplace_back([&]() {
+            for (;;)
+            {
+                const int l = next_idx.fetch_add(1, std::memory_order_relaxed);
+                if (l >= kIconVertN)
+                    break;
+                const std::string path = "/weather/nwp/v1/m/" + mod + "/p/HHL/lvt1/150/lv1/" +
+                                         std::to_string(lvls[l]) + "/r/" + run_tag + "/s/PT000H00M.grib2";
+                std::vector<uint8_t> raw;
+                std::vector<float> vals;
+                bool ok = false;
+                if (http_get(hSess, L"opendata.dwd.de", utf8_w(path), raw))
+                {
+                    if (raw.size() >= 4 && std::memcmp(raw.data(), "GRIB", 4) == 0)
+                        ok = decode_grib2(raw.data(), raw.size(), vals, false) && vals.size() == coords.npts;
+                    else
+                    {
+                        std::vector<uint8_t> dec;
+                        ok = decompress_bz2(raw.data(), raw.size(), dec) &&
+                             decode_grib2(dec.data(), dec.size(), vals, false) && vals.size() == coords.npts;
+                    }
+                }
+                if (ok)
+                {
+                    dl[l].resize(coords.npts);
+                    for (size_t i = 0; i < coords.npts; ++i)
+                    {
+                        const float h = std::isfinite(vals[i]) ? std::clamp(vals[i], 0.0f, 65535.0f) : 0.0f;
+                        dl[l][i] = static_cast<uint16_t>(std::lround(h));
+                    }
+                    ok_cnt.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto &th : pool)
+        th.join();
+
+    if (ok_cnt.load() < kIconVertN)
+        return false;
+
+    {
+        std::ofstream out(cache_path, std::ios::binary | std::ios::trunc);
+        if (out.is_open())
+        {
+            const uint32_t hdr[3] = { kMapMagic, static_cast<uint32_t>(coords.npts),
+                                      static_cast<uint32_t>(kIconVertN) };
+            out.write(reinterpret_cast<const char *>(hdr), 12);
+            for (int l = 0; l < kIconVertN; ++l)
+                out.write(reinterpret_cast<const char *>(dl[l].data()),
+                          static_cast<std::streamsize>(coords.npts * sizeof(uint16_t)));
+        }
+    }
+
+    const std::lock_guard lk(g_mutex);
+    coords.hhl_m = std::move(dl);
+    coords.hhl_ready = true;
+    return true;
+}
+
+bool fetch_icon_vertical(HINTERNET hSess, bool eu, const std::string &run_tag, int64_t cyc, int hr)
+{
+    IconGridCoords &coords = eu ? g_icon_eu_coords : g_icon_gl_coords;
+    if (!ensure_icon_hhl(hSess, eu, run_tag, coords))
+        return false;
+
+    const std::string mod = eu ? "icon-eu" : "icon";
+    const int *lvls = eu ? kIconEuVertLvls : kIconGlVertLvls;
+    char fbuf[8];
+    std::snprintf(fbuf, sizeof(fbuf), "%03d", hr);
+
+    std::array<std::vector<uint8_t>, kIconVertN> clc{};
+    std::atomic<int> next_idx{0};
+    std::atomic<int> ok_cnt{0};
+
+    std::vector<std::thread> pool;
+    for (int t = 0; t < 6; ++t)
+    {
+        pool.emplace_back([&]() {
+            for (;;)
+            {
+                const int l = next_idx.fetch_add(1, std::memory_order_relaxed);
+                if (l >= kIconVertN)
+                    break;
+                const std::string path = "/weather/nwp/v1/m/" + mod + "/p/CLC/lvt1/150/lv1/" +
+                                         std::to_string(lvls[l]) + "/r/" + run_tag + "/s/PT" + fbuf + "H00M.grib2";
+                std::vector<uint8_t> raw;
+                std::vector<float> vals;
+                bool ok = false;
+                if (http_get(hSess, L"opendata.dwd.de", utf8_w(path), raw))
+                {
+                    if (raw.size() >= 4 && std::memcmp(raw.data(), "GRIB", 4) == 0)
+                        ok = decode_grib2(raw.data(), raw.size(), vals, false) && vals.size() == coords.npts;
+                    else
+                    {
+                        std::vector<uint8_t> dec;
+                        ok = decompress_bz2(raw.data(), raw.size(), dec) &&
+                             decode_grib2(dec.data(), dec.size(), vals, false) && vals.size() == coords.npts;
+                    }
+                }
+                if (ok)
+                {
+                    clc[l].resize(coords.npts);
+                    for (size_t i = 0; i < coords.npts; ++i)
+                        clc[l][i] = static_cast<uint8_t>(std::lround(pct_to_cover(vals[i]) * 255.0f));
+                    ok_cnt.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto &th : pool)
+        th.join();
+
+    if (ok_cnt.load() < 10)
+        return false;
+
+    {
+        const std::lock_guard lk(g_mutex);
+        IconSnap &dst = eu ? g_icon_eu : g_icon_gl;
+        if (dst.ready && dst.cycle_utc_s == cyc && dst.fcst_hr == hr)
+        {
+            dst.clc_lvl = std::move(clc);
+            dst.has_vert = true;
+            g_data_seq.fetch_add(1, std::memory_order_release);
+        }
+    }
+    if (g_notify_cb)
+        g_notify_cb();
+    return true;
+}
+
 void worker()
 {
-    HINTERNET hSess = WinHttpOpen(L"ClearStreamWX-Map/0.2.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+    HINTERNET hSess = WinHttpOpen(L"ClearStreamWX-Map/0.3.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
                                   WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSess)
         return;
@@ -1156,7 +1346,7 @@ void worker()
         const bool time_changed = (utc != prev_utc);
         prev_utc = utc;
 
-        const bool want_gfs = (prov == 0) || !g_gfs.has_vert;
+        const bool want_gfs = (prov == 0);
         if (want_gfs && (time_changed || !g_gfs.ready || (now_ms - last_gfs_ms) >= 600000ULL))
         {
             g_fetching.store(true, std::memory_order_relaxed);
@@ -1176,14 +1366,30 @@ void worker()
                 IconSnap snap;
                 if (fetch_icon_surface(hSess, false, utc, snap))
                 {
+                    std::string rtag;
+                    int64_t cyc = 0;
+                    int hr = 0;
+                    bool need_v = true;
                     {
                         const std::lock_guard lk(g_mutex);
+                        if (g_icon_gl.has_vert && g_icon_gl.cycle_utc_s == snap.cycle_utc_s &&
+                            g_icon_gl.fcst_hr == snap.fcst_hr)
+                        {
+                            snap.clc_lvl = std::move(g_icon_gl.clc_lvl);
+                            snap.has_vert = true;
+                            need_v = false;
+                        }
+                        rtag = snap.run_tag;
+                        cyc = snap.cycle_utc_s;
+                        hr = snap.fcst_hr;
                         g_icon_gl = std::move(snap);
                     }
                     last_icon_gl_ms = GetTickCount64();
                     g_data_seq.fetch_add(1, std::memory_order_release);
                     if (g_notify_cb)
                         g_notify_cb();
+                    if (need_v)
+                        fetch_icon_vertical(hSess, false, rtag, cyc, hr);
                 }
                 g_fetching.store(false, std::memory_order_relaxed);
             }
@@ -1193,14 +1399,30 @@ void worker()
                 IconSnap snap;
                 if (fetch_icon_surface(hSess, true, utc, snap))
                 {
+                    std::string rtag;
+                    int64_t cyc = 0;
+                    int hr = 0;
+                    bool need_v = true;
                     {
                         const std::lock_guard lk(g_mutex);
+                        if (g_icon_eu.has_vert && g_icon_eu.cycle_utc_s == snap.cycle_utc_s &&
+                            g_icon_eu.fcst_hr == snap.fcst_hr)
+                        {
+                            snap.clc_lvl = std::move(g_icon_eu.clc_lvl);
+                            snap.has_vert = true;
+                            need_v = false;
+                        }
+                        rtag = snap.run_tag;
+                        cyc = snap.cycle_utc_s;
+                        hr = snap.fcst_hr;
                         g_icon_eu = std::move(snap);
                     }
                     last_icon_eu_ms = GetTickCount64();
                     g_data_seq.fetch_add(1, std::memory_order_release);
                     if (g_notify_cb)
                         g_notify_cb();
+                    if (need_v)
+                        fetch_icon_vertical(hSess, true, rtag, cyc, hr);
                 }
                 g_fetching.store(false, std::memory_order_relaxed);
             }
@@ -1406,10 +1628,61 @@ bool sample_route(const float *lats, const float *lons, size_t count, int provid
         const int ix = std::clamp(static_cast<int>(std::lround(lo_pos / kGfsStep)) % kGfsLonN, 0, kGfsLonN - 1);
         const size_t gfs_pt = static_cast<size_t>(iy) * kGfsLonN + ix;
 
-        if (g_gfs.ready && g_gfs.has_vert)
+        const bool use_icon = (provider == 1 && (g_icon_eu.ready || g_icon_gl.ready));
+        if (use_icon)
+        {
+            const double lw = wrap_lon_180(lon);
+            const bool eu_pt =
+                icon_eu && g_icon_eu.ready && lat >= kEuLatMin && lat <= kEuLatMax && lw >= kEuLonMin &&
+                lw <= kEuLonMax;
+            const IconSnap &sn = eu_pt ? g_icon_eu : (g_icon_gl.ready ? g_icon_gl : g_icon_eu);
+            const IconGridCoords &co = eu_pt ? g_icon_eu_coords : (g_icon_gl.ready ? g_icon_gl_coords : g_icon_eu_coords);
+            const size_t pt = find_nearest_icon(co, lat, lon);
+            if (sn.has_vert && co.hhl_ready)
+            {
+                std::array<int, kIconVertN> valid_idx{};
+                int nvalid = 0;
+                for (int l = 0; l < kIconVertN; ++l)
+                {
+                    if (!sn.clc_lvl[l].empty() && !co.hhl_m[l].empty())
+                        valid_idx[nvalid++] = l;
+                }
+                constexpr double kBinMeters = 800.0 * 0.3048;
+                for (int vi = 0; vi < nvalid; ++vi)
+                {
+                    const int l = valid_idx[vi];
+                    const float c = static_cast<float>(sn.clc_lvl[l][pt]) / 255.0f;
+                    if (!(c > 0.0f))
+                        continue;
+                    const double h_cur = static_cast<double>(co.hhl_m[l][pt]);
+                    const double h_prev = (vi > 0) ? static_cast<double>(co.hhl_m[valid_idx[vi - 1]][pt]) : std::max(0.0, h_cur - 300.0);
+                    const double h_next = (vi + 1 < nvalid) ? static_cast<double>(co.hhl_m[valid_idx[vi + 1]][pt]) : (h_cur + 500.0);
+                    const double lo_m = std::min(h_cur, 0.5 * (h_prev + h_cur));
+                    const double hi_m = std::max(h_cur, 0.5 * (h_cur + h_next));
+                    const int k0 = std::clamp(static_cast<int>(std::floor(lo_m / kBinMeters)), 0, kVertSlices - 1);
+                    const int k1 = std::clamp(static_cast<int>(std::floor(hi_m / kBinMeters)), 0, kVertSlices - 1);
+                    for (int k = k0; k <= k1; ++k)
+                        dst[k] = std::max(dst[k], c);
+                }
+            }
+            else
+            {
+                const float lo_c = sn.low[pt];
+                const float md_c = sn.med[pt];
+                const float hi_c = sn.high[pt];
+                for (int k = 2; k <= 6; ++k)
+                    dst[k] = lo_c;
+                for (int k = 14; k <= 20; ++k)
+                    dst[k] = md_c;
+                for (int k = 33; k <= 41; ++k)
+                    dst[k] = hi_c;
+            }
+            dst[kVertSlices + 0] = sn.prate[pt];
+            dst[kVertSlices + 1] = sn.snow[pt];
+        }
+        else if (g_gfs.ready && g_gfs.has_vert)
         {
             // Collect non-empty vertical levels in order
-            int prev_valid = -1;
             std::array<int, kVertLevelsN> valid_idx{};
             int nvalid = 0;
             for (int l = 0; l < kVertLevelsN; ++l)
@@ -1438,52 +1711,20 @@ bool sample_route(const float *lats, const float *lons, size_t count, int provid
                 for (int k = k0; k <= k1; ++k)
                     dst[k] = std::max(dst[k], c);
             }
-            (void)prev_valid;
+            dst[kVertSlices + 0] = g_gfs.prate[gfs_pt];
+            dst[kVertSlices + 1] = g_gfs.snow[gfs_pt];
         }
-        else
+        else if (g_gfs.ready)
         {
-            float lo_c = 0.0f, md_c = 0.0f, hi_c = 0.0f;
-            if (provider == 1 && (g_icon_eu.ready || g_icon_gl.ready))
-            {
-                const double lw = wrap_lon_180(lon);
-                const bool eu_pt =
-                    icon_eu && g_icon_eu.ready && lat >= kEuLatMin && lat <= kEuLatMax && lw >= kEuLonMin &&
-                    lw <= kEuLonMax;
-                const IconSnap &sn = eu_pt ? g_icon_eu : (g_icon_gl.ready ? g_icon_gl : g_icon_eu);
-                const IconGridCoords &co = eu_pt ? g_icon_eu_coords : (g_icon_gl.ready ? g_icon_gl_coords : g_icon_eu_coords);
-                const size_t pt = find_nearest_icon(co, lat, lon);
-                lo_c = sn.low[pt];
-                md_c = sn.med[pt];
-                hi_c = sn.high[pt];
-            }
-            else if (g_gfs.ready)
-            {
-                lo_c = g_gfs.low[gfs_pt];
-                md_c = g_gfs.med[gfs_pt];
-                hi_c = g_gfs.high[gfs_pt];
-            }
+            const float lo_c = g_gfs.low[gfs_pt];
+            const float md_c = g_gfs.med[gfs_pt];
+            const float hi_c = g_gfs.high[gfs_pt];
             for (int k = 1; k < 8; ++k)
                 dst[k] = lo_c;
             for (int k = 8; k < 25; ++k)
                 dst[k] = md_c;
             for (int k = 25; k < 56; ++k)
                 dst[k] = hi_c;
-        }
-
-        if (provider == 1 && (g_icon_eu.ready || g_icon_gl.ready))
-        {
-            const double lw = wrap_lon_180(lon);
-            const bool eu_pt =
-                icon_eu && g_icon_eu.ready && lat >= kEuLatMin && lat <= kEuLatMax && lw >= kEuLonMin &&
-                lw <= kEuLonMax;
-            const IconSnap &sn = eu_pt ? g_icon_eu : (g_icon_gl.ready ? g_icon_gl : g_icon_eu);
-            const IconGridCoords &co = eu_pt ? g_icon_eu_coords : (g_icon_gl.ready ? g_icon_gl_coords : g_icon_eu_coords);
-            const size_t pt = find_nearest_icon(co, lat, lon);
-            dst[kVertSlices + 0] = sn.prate[pt];
-            dst[kVertSlices + 1] = sn.snow[pt];
-        }
-        else if (g_gfs.ready)
-        {
             dst[kVertSlices + 0] = g_gfs.prate[gfs_pt];
             dst[kVertSlices + 1] = g_gfs.snow[gfs_pt];
         }
