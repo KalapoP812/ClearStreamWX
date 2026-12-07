@@ -3,9 +3,17 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <ctime>
 
 namespace cswx
 {
+
+// Physically fitted 95-wavelength atmosphere constants (Bodhaine Rayleigh, Serdyuchenko 300 DU ozone,
+// ASTM G-173 sun, CIE 1931 -> sRGB, in km^-1) for MSFS 2024's 3-channel Hillaire SkyAtmosphere model.
+constexpr float kRefRayleighRgb[3] = { 5.944e-3f, 12.374e-3f, 29.451e-3f };
+constexpr float kRefOzoneRgb[3] = { 2.830e-3f, 1.623e-3f, 0.033e-3f };
+// Log2 spectral slopes for Angstrom exponent (R=650nm, G=550nm, B=460nm relative to 550nm)
+constexpr float kAerosolSpectralLog2[3] = { -0.30610f, 0.0f, 0.32193f };
 
 struct FogInput
 {
@@ -16,23 +24,53 @@ struct FogInput
     float temp_c = 15.0f;        // 2m temperature (C)
     float rain_mmh = 0.0f;       // Current precipitation rate (mm/h)
     float sfc_cloud = 0.0f;      // Lowest-layer cloud cover (0..1, 0..~400m AGL) for radiation/advection fog
+    bool enable_fog = true;      // Patch Mie volumetric fog/mist/haze
+    bool enable_atmo = true;     // Patch Rayleigh, Ozone, and Angstrom spectral haze
     bool force_snap = false;     // Snap immediately on provider switch / session start
 };
 
 struct FogOutput
 {
     bool active = false;
+    bool patch_atmo = false;         // Write reg[0].xyz (ozone) & reg[1].xyz (Rayleigh)
+    bool patch_mie = false;          // Write reg[1].w, reg[2].xyz, reg[3].xyz, reg[4].w (Mie fog/mist/haze)
     float vis_km = 24.0f;            // Effective meteorological visibility (km)
+    float ozone_du = 300.0f;         // Climatological ozone column (Dobson Units)
+    float ozone_rgb[3] = {};         // CBufferSkyAtmosphereConstant_Z reg[0].xyz (km^-1)
+    float rayleigh_rgb[3] = {};      // CBufferSkyAtmosphereConstant_Z reg[1].xyz (km^-1)
     float mie_scat_rgb[3] = {};      // CBufferSkyAtmosphereConstant_Z reg[2].xyz (km^-1)
     float mie_ext_rgb[3] = {};       // CBufferSkyAtmosphereConstant_Z reg[3].xyz (km^-1)
     float mie_exp_scale = -0.83333f; // CBufferSkyAtmosphereConstant_Z reg[4].w (-1.0 / scale_height_km)
     float mie_phase_g = 0.76f;       // CBufferSkyAtmosphereConstant_Z reg[1].w
 };
 
+// Climatological total ozone column (Dobson Units) by latitude and day-of-year:
+// Tropics ~260 DU year-round; mid/high latitudes peak ~360-380 DU in local spring, ~285 DU in local autumn.
+inline float compute_ozone_column_du(double lat_deg, int64_t utc_s)
+{
+    if (!std::isfinite(lat_deg))
+        return 300.0f;
+    double doy = 80.0;
+    if (utc_s > 0)
+    {
+        const time_t t = static_cast<time_t>(utc_s);
+        struct tm g = {};
+        if (gmtime_s(&g, &t) == 0)
+            doy = static_cast<double>(g.tm_yday + 1);
+    }
+    const double abs_lat = std::clamp(std::abs(lat_deg), 0.0, 90.0);
+    const double lat_frac = std::sin(abs_lat * (3.14159265358979323846 / 180.0));
+    const double mean_du = 258.0 + 78.0 * lat_frac * lat_frac;
+    // Spring peak (~day 95 in NH, ~day 278 in SH)
+    const double phase_doy = (lat_deg >= 0.0) ? (doy - 95.0) : (doy - 278.0);
+    const double amp_du = 46.0 * lat_frac * lat_frac;
+    const double du = mean_du + amp_du * std::cos(2.0 * 3.14159265358979323846 * phase_doy / 365.25);
+    return static_cast<float>(std::clamp(du, 220.0, 440.0));
+}
+
 // Estimate meteorological visibility (km) from NWP surface state (direct VIS, RH, low cloud, rain).
 inline float compute_target_visibility_km(const FogInput &in)
 {
-    // 1. Hygroscopic haze / mist from 2m relative humidity (Kasten-Hanel approximation)
     const float rh = std::clamp(in.rh_pct, 10.0f, 100.0f);
     float vis_rh_km = 45.0f;
     if (rh >= 98.0f)
@@ -44,18 +82,15 @@ inline float compute_target_visibility_km(const FogInput &in)
     else if (rh >= 60.0f)
         vis_rh_km = 12.5f + (85.0f - rh) * 1.15f;  // 12.5 .. 41.25 km (haze -> clear)
 
-    // 2. Lowest-level cloud/fog deck (radiation/advection fog when cloud base reaches ground)
     float vis_sfc_km = 50.0f;
     if (in.sfc_cloud > 0.25f)
     {
         const float f = std::clamp((in.sfc_cloud - 0.25f) / 0.75f, 0.0f, 1.0f);
-        // Stronger fog if RH is also elevated
         const float rh_boost = std::clamp((rh - 75.0f) / 20.0f, 0.25f, 1.0f);
         const float eff = f * rh_boost;
         vis_sfc_km = 0.35f + (1.0f - eff) * (1.0f - eff) * 14.0f;
     }
 
-    // 3. Precipitation visibility reduction (Marshall-Palmer: sigma_rain ~ 0.24 * R^0.68 km^-1)
     float vis_rain_km = 50.0f;
     if (in.rain_mmh > 0.05f)
     {
@@ -65,12 +100,9 @@ inline float compute_target_visibility_km(const FogInput &in)
 
     float vis_km = std::min({ vis_rh_km, vis_sfc_km, vis_rain_km });
 
-    // 4. If provider gives direct NWP surface visibility (NOAA GFS VIS:surface), trust it as primary
-    //    while still allowing rain/surface-fog to cap it smoothly.
     if (in.has_vis_m && std::isfinite(in.vis_m) && in.vis_m > 10.0f)
     {
         const float nwp_km = std::clamp(in.vis_m * 0.001f, 0.25f, 50.0f);
-        // GFS VIS:surface saturates at ~24.1 km; above 20 km let RH/rain refine light haze.
         vis_km = (nwp_km < 20.0f) ? std::min(nwp_km, vis_rain_km) : std::min(nwp_km, vis_km);
     }
 
@@ -87,24 +119,26 @@ public:
         scale_h_km_ = 1.2f;
         albedo_ = 0.93f;
         phase_g_ = 0.76f;
+        angstrom_ = 1.1f;
+        ozone_du_ = 300.0f;
         last_lat_ = 0.0;
         last_lon_ = 0.0;
         last_wall_s_ = 0.0;
     }
 
-    FogOutput update(double lat_deg, double lon_deg, double wall_s, const FogInput &in)
+    FogOutput update(double lat_deg, double lon_deg, int64_t sim_utc_s, double wall_s, const FogInput &in)
     {
         FogOutput out{};
-        if (!in.valid)
+        if (!in.enable_fog && !in.enable_atmo)
             return out;
 
-        const float target_vis_km = compute_target_visibility_km(in);
+        const float target_ozone_du = compute_ozone_column_du(lat_deg, sim_utc_s);
+        const float target_vis_km = in.valid ? compute_target_visibility_km(in) : 28.0f;
 
         // Koschmieder relation: extinction (km^-1) = 3.912 / visibility_km
-        // Subtract typical Rayleigh surface extinction (~0.015 km^-1) so clear air stays crisp.
         const float target_ext = std::clamp(3.912f / target_vis_km - 0.015f, 0.004f, 14.0f);
 
-        // Scale height (km): dense fog hugs the ground (0.22..0.40 km), mist 0.40..0.75 km, haze 0.85..1.35 km
+        // Scale height (km): dense fog hugs the ground (0.22..0.40 km), mist 0.40..0.75 km, haze 0.75..1.20 km
         float target_sh_km = 1.20f;
         if (target_vis_km < 1.5f)
         {
@@ -122,10 +156,12 @@ public:
             target_sh_km = 0.75f + t * 0.45f;
         }
 
-        // Single-scattering albedo & phase asymmetry: water droplets (fog/mist) are brighter & more forward-peaked
+        // Fog/mist (large water droplets): neutral white (Angstrom ~ 0.05), high albedo (0.985), forward-peaked (g=0.84)
+        // Dry continental haze (fine aerosols): Angstrom ~ 1.15 (bluish scatter), albedo ~ 0.915, g=0.76
         const float fog_frac = std::clamp((6.0f - target_vis_km) / 5.0f, 0.0f, 1.0f);
-        const float target_albedo = 0.915f + 0.070f * fog_frac;  // 0.915 (haze) .. 0.985 (fog)
-        const float target_g = 0.76f + 0.08f * fog_frac;         // 0.76 (haze) .. 0.84 (fog)
+        const float target_albedo = 0.915f + 0.070f * fog_frac;
+        const float target_g = 0.76f + 0.08f * fog_frac;
+        const float target_angstrom = 1.15f * (1.0f - fog_frac) + 0.05f * fog_frac;
 
         const bool geo_jump = initialized_ && (!std::isfinite(last_lat_) || !std::isfinite(lat_deg) ||
                                                std::abs(lat_deg - last_lat_) > 0.35 ||
@@ -138,6 +174,8 @@ public:
             scale_h_km_ = target_sh_km;
             albedo_ = target_albedo;
             phase_g_ = target_g;
+            angstrom_ = target_angstrom;
+            ozone_du_ = target_ozone_du;
             initialized_ = true;
         }
         else
@@ -151,6 +189,8 @@ public:
                 scale_h_km_ += (target_sh_km - scale_h_km_) * alpha;
                 albedo_ += (target_albedo - albedo_) * alpha;
                 phase_g_ += (target_g - phase_g_) * alpha;
+                angstrom_ += (target_angstrom - angstrom_) * alpha;
+                ozone_du_ += (target_ozone_du - ozone_du_) * alpha;
             }
         }
 
@@ -160,20 +200,28 @@ public:
 
         const float ext = std::clamp(std::exp(log_ext_), 0.004f, 14.0f);
         const float scat = ext * albedo_;
-        // Subtle spectral Angstrom tint for dry haze (slightly bluer/cleaner shortwave scatter), neutral white for fog
-        const float haze_tint = 1.0f - std::clamp((6.0f - (3.912f / (ext + 0.015f))) / 5.0f, 0.0f, 1.0f);
-        const float r_mul = 1.0f - 0.05f * haze_tint;
-        const float g_mul = 1.0f;
-        const float b_mul = 1.0f + 0.07f * haze_tint;
+
+        // Angstrom spectral scaling when atmosphere scattering is enabled; subtle neutral tint otherwise
+        const float ae = in.enable_atmo ? angstrom_ : (0.25f * (1.0f - fog_frac));
+        for (int c = 0; c < 3; ++c)
+        {
+            const float spec = std::exp2(ae * kAerosolSpectralLog2[c]);
+            out.mie_scat_rgb[c] = scat * spec;
+            out.mie_ext_rgb[c] = ext * spec;
+        }
+
+        const float oz_scale = ozone_du_ / 300.0f;
+        for (int c = 0; c < 3; ++c)
+        {
+            out.ozone_rgb[c] = kRefOzoneRgb[c] * oz_scale;
+            out.rayleigh_rgb[c] = kRefRayleighRgb[c];
+        }
 
         out.active = true;
+        out.patch_atmo = in.enable_atmo;
+        out.patch_mie = in.enable_fog && in.valid;
         out.vis_km = std::clamp(3.912f / (ext + 0.015f), 0.25f, 50.0f);
-        out.mie_scat_rgb[0] = scat * r_mul;
-        out.mie_scat_rgb[1] = scat * g_mul;
-        out.mie_scat_rgb[2] = scat * b_mul;
-        out.mie_ext_rgb[0] = ext * r_mul;
-        out.mie_ext_rgb[1] = ext * g_mul;
-        out.mie_ext_rgb[2] = ext * b_mul;
+        out.ozone_du = ozone_du_;
         out.mie_exp_scale = -1.0f / std::max(0.18f, scale_h_km_);
         out.mie_phase_g = std::clamp(phase_g_, 0.5f, 0.88f);
         return out;
@@ -185,6 +233,8 @@ private:
     float scale_h_km_ = 1.2f;
     float albedo_ = 0.93f;
     float phase_g_ = 0.76f;
+    float angstrom_ = 1.1f;
+    float ozone_du_ = 300.0f;
     double last_lat_ = 0.0;
     double last_lon_ = 0.0;
     double last_wall_s_ = 0.0;

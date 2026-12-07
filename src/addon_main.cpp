@@ -595,48 +595,55 @@ void sim_worker()
                 }
             }
 
-            // Volumetric Fog, Mist & Haze (SkyAtmosphere CB injection, smooth global transitions)
+            // Atmosphere, Sky, Haze & Volumetric Fog (SkyAtmosphere CB injection, smooth global transitions)
             static ULONGLONG last_fog_log_ms = 0;
             static float prev_logged_vis = -1.0f;
             static bool prev_fog_active = false;
             static cswx::Provider prev_fog_prov = cswx::Provider::DwdIcon;
-            if (session_on && s.dynamic_clouds && s.inject_fog && std::isfinite(use_lat) && std::isfinite(use_lon))
+            if (session_on && s.dynamic_clouds && (s.inject_fog || s.inject_atmosphere) && std::isfinite(use_lat) &&
+                std::isfinite(use_lon))
             {
                 cswx::FogInput fin{};
+                fin.enable_fog = s.inject_fog;
+                fin.enable_atmo = s.inject_atmosphere;
                 fin.force_snap = !prev_fog_active || (prev_fog_prov != s.provider);
-                if (s.provider == cswx::Provider::DwdIcon)
+                if (s.inject_fog)
                 {
-                    dwd_icon::SurfaceWeather sw{};
-                    if (dwd_icon::query_surface_weather(use_lat, use_lon, utc, sw) && sw.valid)
+                    if (s.provider == cswx::Provider::DwdIcon)
                     {
-                        fin.valid = true;
-                        fin.has_vis_m = false;
-                        fin.rh_pct = sw.rh_pct;
-                        fin.temp_c = sw.temp_c;
-                        fin.rain_mmh = sw.rain_now_mmh;
-                        fin.sfc_cloud = sw.sfc_cloud;
+                        dwd_icon::SurfaceWeather sw{};
+                        if (dwd_icon::query_surface_weather(use_lat, use_lon, utc, sw) && sw.valid)
+                        {
+                            fin.valid = true;
+                            fin.has_vis_m = false;
+                            fin.rh_pct = sw.rh_pct;
+                            fin.temp_c = sw.temp_c;
+                            fin.rain_mmh = sw.rain_now_mmh;
+                            fin.sfc_cloud = sw.sfc_cloud;
+                        }
+                    }
+                    else
+                    {
+                        noaa_gfs::SurfaceWeather sw{};
+                        if (noaa_gfs::query_surface_weather(use_lat, use_lon, sw) && sw.valid)
+                        {
+                            fin.valid = true;
+                            fin.has_vis_m = sw.has_vis;
+                            fin.vis_m = sw.vis_m;
+                            fin.rh_pct = sw.rh_pct;
+                            fin.temp_c = sw.temp_c;
+                            fin.rain_mmh = sw.rain_mmh;
+                            fin.sfc_cloud = sw.sfc_cloud;
+                        }
                     }
                 }
-                else
-                {
-                    noaa_gfs::SurfaceWeather sw{};
-                    if (noaa_gfs::query_surface_weather(use_lat, use_lon, sw) && sw.valid)
-                    {
-                        fin.valid = true;
-                        fin.has_vis_m = sw.has_vis;
-                        fin.vis_m = sw.vis_m;
-                        fin.rh_pct = sw.rh_pct;
-                        fin.temp_c = sw.temp_c;
-                        fin.rain_mmh = sw.rain_mmh;
-                        fin.sfc_cloud = sw.sfc_cloud;
-                    }
-                }
-                if (fin.valid)
+                if (fin.valid || fin.enable_atmo)
                 {
                     prev_fog_active = true;
                     prev_fog_prov = s.provider;
                     const double wall_s = static_cast<double>(GetTickCount64()) * 0.001;
-                    const cswx::FogOutput fo = g_fog_tracker.update(use_lat, use_lon, wall_s, fin);
+                    const int64_t eff_utc = (utc > 0) ? utc : static_cast<int64_t>(std::time(nullptr));
+                    const cswx::FogOutput fo = g_fog_tracker.update(use_lat, use_lon, eff_utc, wall_s, fin);
                     {
                         const std::lock_guard flock(g_fog_param_mutex);
                         g_fog_target = fo;
@@ -647,13 +654,14 @@ void sim_worker()
                     const bool vis_changed =
                         (prev_logged_vis < 0.0f) || (std::abs(fo.vis_km - prev_logged_vis) >= 1.5f) ||
                         ((fo.vis_km < 5.0f) && (std::abs(fo.vis_km - prev_logged_vis) >= 0.4f));
-                    if (vis_changed || (fo.vis_km < 12.0f && now_f_ms - last_fog_log_ms >= 30000ULL))
+                    if (vis_changed || (fo.patch_mie && fo.vis_km < 12.0f && now_f_ms - last_fog_log_ms >= 30000ULL))
                     {
                         last_fog_log_ms = now_f_ms;
                         prev_logged_vis = fo.vis_km;
-                        log_msg("intent [fog]: vis=%.2fkm (RH=%.0f%% sfc_cld=%.2f rain=%.2fmm/h) -> mie_ext=%.3f/km "
-                                "sh=%.2fkm g=%.2f",
-                                fo.vis_km, fin.rh_pct, fin.sfc_cloud, fin.rain_mmh, fo.mie_ext_rgb[1],
+                        log_msg("intent [atmo/fog]: atmo=%d(O3=%.0fDU) fog=%d(vis=%.2fkm RH=%.0f%% sfc_cld=%.2f "
+                                "rain=%.2fmm/h) -> mie_ext=%.3f/km sh=%.2fkm g=%.2f",
+                                fo.patch_atmo ? 1 : 0, fo.ozone_du, fo.patch_mie ? 1 : 0, fo.vis_km, fin.rh_pct,
+                                fin.sfc_cloud, fin.rain_mmh, fo.mie_ext_rgb[1],
                                 -1.0f / std::min(-0.01f, fo.mie_exp_scale), fo.mie_phase_g);
                     }
                 }
@@ -661,7 +669,7 @@ void sim_worker()
             else
             {
                 g_fog_override_active.store(false, std::memory_order_release);
-                if (!session_on || !s.dynamic_clouds || !s.inject_fog)
+                if (!session_on || !s.dynamic_clouds || (!s.inject_fog && !s.inject_atmosphere))
                 {
                     g_fog_tracker.reset();
                     prev_logged_vis = -1.0f;
@@ -741,6 +749,11 @@ std::unordered_map<uint64_t, bool> g_atmo_psos;
 std::atomic<bool> g_has_atmo_pso{false};
 std::atomic<uint64_t> g_atmo_pso_gen{1};
 thread_local uint64_t tl_atmo_cmd = 0;
+
+std::unordered_map<uint64_t, bool> g_atmo_ps_psos;
+std::atomic<bool> g_has_atmo_ps_pso{false};
+std::atomic<uint64_t> g_atmo_ps_pso_gen{1};
+thread_local uint64_t tl_atmo_ps_cmd = 0;
 
 std::unordered_map<uint64_t, bool> g_gbuffer_psos;
 std::atomic<bool> g_has_gbuffer_pso{false};
@@ -909,6 +922,8 @@ struct TlCmdTable
 };
 thread_local std::array<TlCmdTable, 4> tl_cmd_cb{};
 thread_local uint32_t tl_cmd_cb_next = 0;
+thread_local std::array<TlCmdTable, 4> tl_cmd_ps_cb{};
+thread_local uint32_t tl_cmd_ps_cb_next = 0;
 
 std::mutex g_cb_mutex;
 constexpr size_t kMaxFastCbHeaps = 512;
@@ -1230,6 +1245,31 @@ bool is_atmo_pso(uint64_t handle)
     return hit;
 }
 
+bool is_atmo_ps_pso(uint64_t handle)
+{
+    if (!g_has_atmo_ps_pso.load(std::memory_order_relaxed))
+        return false;
+    const uint64_t gen = g_atmo_ps_pso_gen.load(std::memory_order_acquire);
+    struct AtmoPsSlot
+    {
+        uint64_t pso = 0;
+        uint64_t gen = 0;
+        bool is_atmo = false;
+    };
+    thread_local std::array<AtmoPsSlot, 16> tl_cache{};
+    const size_t idx = (handle >> 4) & 15u;
+    if (tl_cache[idx].pso == handle && tl_cache[idx].gen == gen)
+        return tl_cache[idx].is_atmo;
+
+    bool hit = false;
+    {
+        const std::lock_guard lock(g_pso_mutex);
+        hit = (g_atmo_ps_psos.find(handle) != g_atmo_ps_psos.end());
+    }
+    tl_cache[idx] = { handle, gen, hit };
+    return hit;
+}
+
 void on_init_pipeline(reshade::api::device *, reshade::api::pipeline_layout, uint32_t count,
                       const reshade::api::pipeline_subobject *subobjects, reshade::api::pipeline pso)
 {
@@ -1269,8 +1309,9 @@ void on_init_pipeline(reshade::api::device *, reshade::api::pipeline_layout, uin
             else
             {
                 static constexpr const char *kAtmoMarkers[] = {
-                    "ch_camera_volume",    "ch_transmittance_lut", "ch_multi_scatt", "ch_sky_view",
-                    "ch_atmosphereLight",  "ch_sky",               "ph_globalCloudAtmospherics",
+                    "ch_camera_volume",       "ch_transmittance_lut",   "ch_multi_scatt", "ch_sky_view",
+                    "ch_atmosphereLight",     "ch_sky",                 "ph_globalCloudAtmospherics",
+                    "ch_sunMoonExtinctionMap", "ch_volumetric_clouds_render",
                 };
                 for (const char *mk : kAtmoMarkers)
                 {
@@ -1307,6 +1348,25 @@ void on_init_pipeline(reshade::api::device *, reshade::api::pipeline_layout, uin
                     g_wet_logged_first_pso = true;
                     log_msg("discovered ph_base_gbuffer pixel PSO (0x%llx, %zu bytes)",
                             static_cast<unsigned long long>(pso.handle), sd->code_size);
+                }
+            }
+            else
+            {
+                static constexpr const char *kAtmoPsMarkers[] = {
+                    "ps_deferredRendering",
+                    "ph_volumetric_clouds_merge",
+                };
+                for (const char *mk : kAtmoPsMarkers)
+                {
+                    const size_t mlen = std::strlen(mk);
+                    if (sd->code_size >= mlen && std::search(beg, end, mk, mk + mlen) != end)
+                    {
+                        const std::lock_guard lock(g_pso_mutex);
+                        g_atmo_ps_psos[pso.handle] = true;
+                        g_has_atmo_ps_pso.store(true, std::memory_order_relaxed);
+                        g_atmo_ps_pso_gen.fetch_add(1, std::memory_order_release);
+                        break;
+                    }
                 }
             }
         }
@@ -1393,6 +1453,9 @@ void on_destroy_device(reshade::api::device *dev)
         g_atmo_psos.clear();
         g_has_atmo_pso.store(false, std::memory_order_relaxed);
         g_atmo_pso_gen.fetch_add(1, std::memory_order_release);
+        g_atmo_ps_psos.clear();
+        g_has_atmo_ps_pso.store(false, std::memory_order_relaxed);
+        g_atmo_ps_pso_gen.fetch_add(1, std::memory_order_release);
     }
     {
         const std::lock_guard lock(g_cb_mutex);
@@ -1910,16 +1973,18 @@ void patch_upload_cbs_batch(reshade::api::device *dev, const std::vector<FrameWe
 
 void patch_fog_cbs_batch(reshade::api::device *dev, const std::vector<FrameWetCb> &cbs, const cswx::FogOutput &fog)
 {
-    if (!dev || cbs.empty() || !fog.active)
+    if (!dev || cbs.empty() || !fog.active || (!fog.patch_atmo && !fog.patch_mie))
         return;
     // CBufferSkyAtmosphereConstant_Z (208 bytes, 256-byte CBV):
+    //   reg[0].xyz (off +0):  ozone_absorption_rgb (km^-1)
+    //   reg[1].xyz (off +16): rayleigh_scattering_rgb (km^-1)
     //   reg[1].w   (off +28): mie_phase_g
     //   reg[2].xyz (off +32): mie_scattering_rgb (km^-1)
     //   reg[2].w   (off +44): bottom_radius_km (~6360.0) [fingerprint]
     //   reg[3].xyz (off +48): mie_extinction_rgb (km^-1)
     //   reg[4].w   (off +76): mie_exp_scale (-1 / scale_height_km)
     //   reg[5].w   (off +92): rayleigh_exp_scale (~-0.125) [fingerprint]
-    constexpr uint64_t kFogMapStart = 28ULL;
+    constexpr uint64_t kFogMapStart = 0ULL;
     constexpr uint64_t kFogMapEnd = 96ULL;
     const size_t n = cbs.size();
     for (size_t i = 0; i < n; ++i)
@@ -1977,20 +2042,30 @@ void patch_fog_cbs_batch(reshade::api::device *dev, const std::vector<FrameWetCb
             uint8_t *cb = base + (cbs[j].offset - min_off);
             float bottom_r = 0.0f;
             float ray_scale = 0.0f;
-            std::memcpy(&bottom_r, cb + (44ULL - kFogMapStart), 4);
-            std::memcpy(&ray_scale, cb + (92ULL - kFogMapStart), 4);
+            std::memcpy(&bottom_r, cb + 44ULL, 4);
+            std::memcpy(&ray_scale, cb + 92ULL, 4);
             if (!(bottom_r >= 6300.0f && bottom_r <= 6420.0f && ray_scale <= -0.05f && ray_scale >= -0.25f))
                 continue;
 
-            std::memcpy(cb + (28ULL - kFogMapStart), &fog.mie_phase_g, 4);
-            std::memcpy(cb + (32ULL - kFogMapStart), fog.mie_scat_rgb, 12);
-            std::memcpy(cb + (48ULL - kFogMapStart), fog.mie_ext_rgb, 12);
-            std::memcpy(cb + (76ULL - kFogMapStart), &fog.mie_exp_scale, 4);
+            if (fog.patch_atmo)
+            {
+                std::memcpy(cb + 0ULL, fog.ozone_rgb, 12);
+                std::memcpy(cb + 16ULL, fog.rayleigh_rgb, 12);
+            }
+            if (fog.patch_mie)
+            {
+                std::memcpy(cb + 28ULL, &fog.mie_phase_g, 4);
+                std::memcpy(cb + 32ULL, fog.mie_scat_rgb, 12);
+                std::memcpy(cb + 48ULL, fog.mie_ext_rgb, 12);
+                std::memcpy(cb + 76ULL, &fog.mie_exp_scale, 4);
+            }
 
             if (!g_fog_logged_patch.exchange(true, std::memory_order_relaxed))
             {
-                log_msg("volumetric fog CB patch active (SkyAtmosphere): vis=%.2fkm mie_ext=%.3f/km sh=%.2fkm g=%.2f",
-                        fog.vis_km, fog.mie_ext_rgb[1], -1.0f / std::min(-0.01f, fog.mie_exp_scale), fog.mie_phase_g);
+                log_msg("SkyAtmosphere CB patch active: atmo=%d(O3=%.0fDU) fog=%d(vis=%.2fkm mie_ext=%.3f/km "
+                        "sh=%.2fkm g=%.2f)",
+                        fog.patch_atmo ? 1 : 0, fog.ozone_du, fog.patch_mie ? 1 : 0, fog.vis_km, fog.mie_ext_rgb[1],
+                        -1.0f / std::min(-0.01f, fog.mie_exp_scale), fog.mie_phase_g);
             }
         }
         dev->unmap_buffer_region({ buf });
@@ -2571,6 +2646,8 @@ void on_reset_command_list(reshade::api::command_list *cmd)
         tl_wet_gbuffer_cmd = 0;
     if (tl_atmo_cmd == native)
         tl_atmo_cmd = 0;
+    if (tl_atmo_ps_cmd == native)
+        tl_atmo_ps_cmd = 0;
     if (tl_wet_pending_cmd == native)
         tl_wet_pending_cmd = 0;
     if (!tl_gfx_tables.empty())
@@ -2673,6 +2750,22 @@ void on_execute_command_list(reshade::api::command_queue *queue, reshade::api::c
 
 void on_bind_pipeline(reshade::api::command_list *cmd, reshade::api::pipeline_stage stages, reshade::api::pipeline pso)
 {
+    if ((stages & reshade::api::pipeline_stage::pixel_shader) == reshade::api::pipeline_stage::pixel_shader)
+    {
+        if (g_has_atmo_ps_pso.load(std::memory_order_relaxed) &&
+            g_fog_override_active.load(std::memory_order_relaxed))
+        {
+            const uint64_t native = cmd->get_native();
+            if (is_atmo_ps_pso(pso.handle))
+                tl_atmo_ps_cmd = native;
+            else if (tl_atmo_ps_cmd == native)
+                tl_atmo_ps_cmd = 0;
+        }
+        else if (tl_atmo_ps_cmd != 0)
+        {
+            tl_atmo_ps_cmd = 0;
+        }
+    }
     if ((stages & reshade::api::pipeline_stage::pixel_shader) == reshade::api::pipeline_stage::pixel_shader &&
         g_has_gbuffer_pso.load(std::memory_order_relaxed))
     {
@@ -2778,6 +2871,31 @@ void on_bind_descriptor_tables(reshade::api::command_list *cmd, reshade::api::sh
 {
     if ((stages & reshade::api::shader_stage::pixel) == reshade::api::shader_stage::pixel)
     {
+        if (g_fog_override_active.load(std::memory_order_relaxed) &&
+            g_has_atmo_ps_pso.load(std::memory_order_relaxed) &&
+            2u >= first && 2u < first + count)
+        {
+            const uint32_t idx2 = 2u - first;
+            if (tables[idx2].handle != 0)
+            {
+                reshade::api::descriptor_heap heap = {0};
+                uint32_t off = 0;
+                cmd->get_device()->get_descriptor_heap_offset(tables[idx2], 0, 0, &heap, &off);
+                const uint64_t cmd_native = cmd->get_native();
+                bool stored = false;
+                for (auto &e : tl_cmd_ps_cb)
+                {
+                    if (e.cmd == cmd_native)
+                    {
+                        e.table = { heap.handle, off, 16 };
+                        stored = true;
+                        break;
+                    }
+                }
+                if (!stored)
+                    tl_cmd_ps_cb[tl_cmd_ps_cb_next++ & 3u] = { cmd_native, { heap.handle, off, 16 } };
+            }
+        }
         if (!g_wet_capture_done.load(std::memory_order_relaxed))
         {
             if (g_session_active.load(std::memory_order_relaxed) && g_has_gbuffer_pso.load(std::memory_order_relaxed))
@@ -4381,17 +4499,8 @@ bool handle_snow_dispatch(reshade::api::command_list *cmd, uint64_t cmd_native, 
     return false;
 }
 
-void handle_atmo_dispatch(reshade::api::command_list *cmd, uint64_t cmd_native)
+void handle_atmo_table(reshade::api::command_list *cmd, const BoundSlot &cb_tbl)
 {
-    BoundSlot cb_tbl{};
-    for (const auto &e : tl_cmd_cb)
-    {
-        if (e.cmd == cmd_native)
-        {
-            cb_tbl = e.table;
-            break;
-        }
-    }
     if (cb_tbl.heap == 0)
         return;
 
@@ -4425,7 +4534,7 @@ void handle_atmo_dispatch(reshade::api::command_list *cmd, uint64_t cmd_native)
     if (!fo.active)
         return;
 
-    // Dual-patch: patch immediately on dispatch AND queue for execute_command_list right before GPU submission
+    // Dual-patch: patch immediately AND queue for execute_command_list right before GPU submission
     patch_fog_cbs_batch(cmd->get_device(), tl_cands, fo);
     {
         const std::lock_guard wlock(g_wet_exec_mutex);
@@ -4446,6 +4555,36 @@ void handle_atmo_dispatch(reshade::api::command_list *cmd, uint64_t cmd_native)
         if (!g_pending_fog_cbs.empty())
             g_has_pending_fog_cbs.store(true, std::memory_order_release);
     }
+}
+
+void handle_atmo_dispatch(reshade::api::command_list *cmd, uint64_t cmd_native)
+{
+    for (const auto &e : tl_cmd_cb)
+    {
+        if (e.cmd == cmd_native)
+        {
+            handle_atmo_table(cmd, e.table);
+            return;
+        }
+    }
+}
+
+bool on_draw(reshade::api::command_list *cmd, uint32_t, uint32_t, uint32_t, uint32_t)
+{
+    if (tl_atmo_ps_cmd == 0)
+        return false;
+    const uint64_t cmd_native = cmd->get_native();
+    if (cmd_native != tl_atmo_ps_cmd || !g_fog_override_active.load(std::memory_order_acquire))
+        return false;
+    for (const auto &e : tl_cmd_ps_cb)
+    {
+        if (e.cmd == cmd_native)
+        {
+            handle_atmo_table(cmd, e.table);
+            break;
+        }
+    }
+    return false;
 }
 
 bool on_dispatch(reshade::api::command_list *cmd, uint32_t gx, uint32_t gy, uint32_t gz)
@@ -5022,6 +5161,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         reshade::register_event<reshade::addon_event::copy_texture_region>(on_copy_texture_region);
         reshade::register_event<reshade::addon_event::copy_resource>(on_copy_resource);
         reshade::register_event<reshade::addon_event::dispatch>(on_dispatch);
+        reshade::register_event<reshade::addon_event::draw>(on_draw);
     }
     else if (reason == DLL_PROCESS_DETACH)
     {
