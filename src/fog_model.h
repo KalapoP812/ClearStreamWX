@@ -68,6 +68,25 @@ inline float compute_ozone_column_du(double lat_deg, int64_t utc_s)
     return static_cast<float>(std::clamp(du, 220.0, 440.0));
 }
 
+// Compute sine of solar elevation angle at (lat_deg, lon_deg, utc_s) in [-1, 1].
+inline double fog_solar_elevation_sin(double lat_deg, double lon_deg, int64_t utc_s)
+{
+    if (!std::isfinite(lat_deg) || !std::isfinite(lon_deg) || utc_s <= 0)
+        return 0.5;
+    const time_t t = static_cast<time_t>(utc_s);
+    struct tm g = {};
+    if (gmtime_s(&g, &t) != 0)
+        return 0.5;
+    constexpr double kDegToRad = 0.017453292519943295;
+    const double doy = static_cast<double>(g.tm_yday + 1);
+    const double utc_hr = g.tm_hour + g.tm_min / 60.0 + g.tm_sec / 3600.0;
+    const double decl = 23.44 * kDegToRad * std::sin((2.0 * 3.14159265358979323846 / 365.25) * (doy - 81.0));
+    const double solar_hr = utc_hr + lon_deg / 15.0;
+    const double hour_ang = 15.0 * (solar_hr - 12.0) * kDegToRad;
+    const double lat_rad = std::clamp(lat_deg, -89.9, 89.9) * kDegToRad;
+    return std::sin(lat_rad) * std::sin(decl) + std::cos(lat_rad) * std::cos(decl) * std::cos(hour_ang);
+}
+
 // Estimate meteorological visibility (km) from NWP surface state (direct VIS, RH, low cloud, rain).
 inline float compute_target_visibility_km(const FogInput &in)
 {
@@ -136,7 +155,7 @@ public:
         const float target_vis_km = in.valid ? compute_target_visibility_km(in) : 28.0f;
 
         // Koschmieder relation: extinction (km^-1) = 3.912 / visibility_km
-        const float target_ext = std::clamp(3.912f / target_vis_km - 0.015f, 0.004f, 14.0f);
+        float target_ext = std::clamp(3.912f / target_vis_km - 0.015f, 0.004f, 14.0f);
 
         // Scale height (km): dense fog hugs the ground (0.22..0.40 km), mist 0.40..0.75 km, haze 0.75..1.20 km
         float target_sh_km = 1.20f;
@@ -159,9 +178,32 @@ public:
         // Fog/mist (large water droplets): neutral white (Angstrom ~ 0.05), high albedo (0.985), forward-peaked (g=0.84)
         // Dry continental haze (fine aerosols): Angstrom ~ 1.15 (bluish scatter), albedo ~ 0.915, g=0.76
         const float fog_frac = std::clamp((6.0f - target_vis_km) / 5.0f, 0.0f, 1.0f);
-        const float target_albedo = 0.915f + 0.070f * fog_frac;
+        float target_albedo = 0.915f + 0.070f * fog_frac;
         const float target_g = 0.76f + 0.08f * fog_frac;
         const float target_angstrom = 1.15f * (1.0f - fog_frac) + 0.05f * fog_frac;
+
+        // Night-time light-pollution preservation:
+        // MSFS 2024's aerial-perspective volume only scatters sun/moon light, while city light pollution glows
+        // behind its transmittance. High low-altitude extinction at night creates a dark black band along the
+        // horizon. Smoothly ease haze/mist extinction and raise scale height & albedo when the sun is below horizon.
+        const double sin_el = fog_solar_elevation_sin(lat_deg, lon_deg, sim_utc_s);
+        const float night_u = static_cast<float>(std::clamp((0.02 - sin_el) / 0.14, 0.0, 1.0));
+        const float night_frac = night_u * night_u * (3.0f - 2.0f * night_u);  // smoothstep: 0=day, 1=night
+        if (night_frac > 0.001f)
+        {
+            // MSFS stock night extinction is ~0.004-0.014 km^-1; keeping night haze/mist near stock preserves
+            // glowing city light pollution on the horizon while keeping genuine thick fog (< 1.5 km) foggy.
+            const float night_cap = (target_vis_km < 1.2f) ? 1.8f : (target_vis_km < 2.5f ? 0.045f : 0.012f);
+            const float night_scale = (target_vis_km < 1.2f) ? 0.45f : (target_vis_km < 2.5f ? 0.18f : 0.10f);
+            const float night_ext = std::min(target_ext * night_scale, night_cap);
+            target_ext = target_ext + (night_ext - target_ext) * night_frac;
+            if (target_vis_km >= 1.2f)
+            {
+                const float night_sh = std::max(target_sh_km, 1.25f);
+                target_sh_km = target_sh_km + (night_sh - target_sh_km) * night_frac;
+            }
+            target_albedo = target_albedo + (0.998f - target_albedo) * night_frac;
+        }
 
         const bool geo_jump = initialized_ && (!std::isfinite(last_lat_) || !std::isfinite(lat_deg) ||
                                                std::abs(lat_deg - last_lat_) > 0.35 ||

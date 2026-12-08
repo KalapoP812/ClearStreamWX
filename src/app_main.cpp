@@ -37,7 +37,7 @@ constexpr UINT kTimerId = 1;
 constexpr UINT kMsgSimBriefDone = WM_APP + 101;
 constexpr UINT kMsgMapWxUpdated = WM_APP + 102;
 constexpr UINT kMsgUpdateDone = WM_APP + 103;
-constexpr char kAppVersion[] = "0.3.0";
+constexpr char kAppVersion[] = "0.4.0";
 constexpr WORD kAppIconId = 101;
 constexpr wchar_t kWndClass[] = L"ClearStreamWXWebViewClass";
 
@@ -314,7 +314,7 @@ bool winhttp_get_utf8(const std::wstring &host, const std::wstring &path, std::s
 {
     out_body.clear();
     out_err.clear();
-    HINTERNET hSess = WinHttpOpen(L"ClearStreamWX/0.3.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+    HINTERNET hSess = WinHttpOpen(L"ClearStreamWX/0.4.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
                                   WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSess)
     {
@@ -1089,7 +1089,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow)
     wc.lpszClassName = kWndClass;
     RegisterClassExW(&wc);
 
-    g_hwnd = CreateWindowExW(0, kWndClass, L"ClearStream WX v0.3.0",
+    g_hwnd = CreateWindowExW(0, kWndClass, L"ClearStream WX v0.4.0",
                              WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                              CW_USEDEFAULT, CW_USEDEFAULT, 1320, 820, nullptr, nullptr, hInst, nullptr);
     if (hIconBig)
