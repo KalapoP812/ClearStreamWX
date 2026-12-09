@@ -35,7 +35,6 @@
       persistent_wetness: true,
       inject_fog: true,
       inject_atmosphere: true,
-      remove_cirrus: true,
       night_fog_mode: 0,
       twilight_darken: 0.5,
       historical: false,
@@ -1018,7 +1017,6 @@
     document.getElementById("chkWetness").checked = Boolean(s.persistent_wetness);
     document.getElementById("chkFog").checked = Boolean(s.inject_fog ?? true);
     document.getElementById("chkAtmo").checked = Boolean(s.inject_atmosphere ?? true);
-    document.getElementById("chkRemoveCirrus").checked = Boolean(s.remove_cirrus ?? true);
     document.getElementById("selNightFog").value = String(s.night_fog_mode ?? 0);
     document.getElementById("chkHistorical").checked = Boolean(s.historical);
     document.getElementById("inpSimbriefUser").value = s.simbrief_user || "";
@@ -1117,9 +1115,6 @@
   });
   document.getElementById("chkAtmo").addEventListener("change", (e) => {
     pushSettingsPatch({ inject_atmosphere: e.target.checked });
-  });
-  document.getElementById("chkRemoveCirrus").addEventListener("change", (e) => {
-    pushSettingsPatch({ remove_cirrus: e.target.checked });
   });
   document.getElementById("selNightFog").addEventListener("change", (e) => {
     pushSettingsPatch({ night_fog_mode: Number(e.target.value) });

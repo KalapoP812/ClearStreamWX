@@ -1,4 +1,4 @@
-# ClearStream WX (`v0.4.0` Beta)
+# ClearStream WX (`v0.4.1` Beta)
 
 Standalone **dynamic live weather cloud, precipitation, volumetric fog/mist/haze, atmosphere scattering, snow cover, and ground wetness injector** + **interactive weather map companion app** for **Microsoft Flight Simulator 2024**, powered by **NOAA GFS** and **DWD ICON**.
 
@@ -14,6 +14,10 @@ Standalone **dynamic live weather cloud, precipitation, volumetric fog/mist/haze
 
 > [!NOTE]
 > Sometimes the simulator's weather engine may not immediately reflect the real world weather conditions. This is **not a bug in ClearStream WX**; both NOAA GFS and DWD ICON are **forecast models** that may differ from the current observed weather. ClearStream WX will always display the latest forecast data available from the selected provider.
+
+> [!NOTE]
+> **Known Limitation — Volumetric Fog, Mist & Haze with Night-Time City Light Pollution**
+> MSFS 2024's aerial-perspective atmosphere buffer (`CBufferSkyAtmosphereConstant_Z`) only computes in-scattering from the **sun and moon** — it has no city light-pollution scattering term. At night over lit cities, higher Mie haze/fog extinction attenuates the horizon glow (making the lower horizon darker), while lowering extinction preserves the city glow at the cost of higher night-time visibility. Use the **Night Fog / Haze Behavior** setting (`Stock Blend`, `Balanced`, or `Full Physical`) to choose the trade-off you prefer.
 ---
 
 ## Key Features
@@ -22,11 +26,11 @@ Standalone **dynamic live weather cloud, precipitation, volumetric fog/mist/haze
 - **Instant & Clean-Exit Restore:** Toggling dynamic injection off, leaving a flight session, or closing `ClearStreamWX.exe` restores MSFS 2024's stock live weather maps from GPU backup.
 - **Interactive Global Weather Map:** Built-in MapLibre GL + OpenFreeMap companion UI displaying global **Precipitation**, **Clouds** (`Total / Low / Med / High` band filter), and **Snow Cover**, with zoom-adaptive resolution and an adjustable **Map Smoothing** slider (`0%` raw NWP cells to `100%` smoothed).
 - **Vertical Weather Profile & SimBrief OFP:** Automatically refreshes your latest SimBrief flight plan (`OFP`) on launch (plus a manual **Refresh** button), plots the route and waypoints on the map, and renders a full-route (or heading-ahead) 3D vertical cross-section up to `48,000 ft` for both **NOAA GFS** (20 pressure levels) and **DWD ICON** (18 model levels).
-- **Volumetric Fog, Mist & Haze:** Drives MSFS 2024's SkyAtmosphere / aerial-perspective pipeline (`CBufferSkyAtmosphereConstant_Z`) from both **NOAA GFS** (`VIS`, `RH`, `TMP`, `PRATE`, low cloud) and **DWD ICON** (`RELHUM_2M`, `T_2M`, `TOT_PREC`, surface cloud) with smooth log-space spatial/temporal transitions, distant-mountain blending (`ps_deferredRendering`), and night-time city light-pollution preservation.
-- **Atmosphere & Sky Scattering (Rayleigh / Ozone):** Replaces stock MSFS sky coefficients with 95-wavelength fitted Bodhaine Rayleigh scattering, latitude/season-scaled Serdyuchenko ozone absorption, and Angstrom spectral aerosol haze.
+- **Volumetric Fog, Mist & Haze:** Drives MSFS 2024's SkyAtmosphere / aerial-perspective pipeline (`CBufferSkyAtmosphereConstant_Z`) from both **NOAA GFS** (`VIS`, `RH`, `TMP`, `PRATE`, low cloud) and **DWD ICON** (`RELHUM_2M`, `T_2M`, `TOT_PREC`, surface cloud) with smooth log-space spatial/temporal transitions, distant-mountain blending (`ps_deferredRendering`), and a configurable **Night Fog / Haze Behavior** mode (`Stock Blend`, `Balanced`, or `Full Physical`).
+- **Atmosphere & Sky Scattering (Rayleigh / Ozone) & Twilight Sky Darkening:** Replaces stock MSFS sky coefficients with 95-wavelength fitted Bodhaine Rayleigh scattering, latitude/season-scaled Serdyuchenko ozone absorption, Angstrom spectral aerosol haze, and an adjustable **Twilight Sky Darkening** slider (`0%–100%`) that neutrally lowers MSFS 2024's overly bright post-sunset / pre-sunrise sky without shifting its color temperature.
 - **Live & Historical Time:** Supports real-time forecasts as well as **24h Historical Weather** synced to the simulator's UTC clock (`ZULU TIME`).
 - **ICON Snow Cover Injection (Experimental):** Replaces MSFS 2024's snow cover with DWD ICON `H_SNOW` data (`ch_snowIceBlend`).
-- **Persistent Ground Wetness & Drying:** Models paved-surface moisture accumulation and realistic weather-driven evaporation using past 6-hour `TOT_PREC` and live temperature, humidity, wind, cloud cover, and solar elevation (`cb1[26].w`), automatically yielding to stock wetness whenever stock is wetter.
+- **Persistent Ground Wetness & Drying:** Models paved-surface moisture accumulation and realistic weather-driven evaporation using past 6-hour `TOT_PREC` and live temperature, humidity, wind, cloud cover, and solar elevation (`cb1[26].w`), with smooth bidirectional distance-driven transitions when flying between wet and dry regions and automatic yield to stock wetness whenever stock is wetter.
 - **Auto-Update Checker:** Checks GitHub Releases on launch (and via **Check for Updates** in Settings) and displays Markdown release notes when a newer version is available.
 
 ---
@@ -63,7 +67,7 @@ Standalone **dynamic live weather cloud, precipitation, volumetric fog/mist/haze
 3. Toggle **Dynamic Injection** on in the top-left card to begin live injection into the simulator.
 4. Use **Weather Layers** to toggle **Precipitation**, **Clouds** (`Total / Low / Med / High`), **Snow Cover**, and adjust **Map Smoothing** (`0%` raw grid cells to `100%` smoothed).
 5. Choose your **Source Provider** (`NOAA GFS` or `DWD ICON`), and optionally enter your **SimBrief Username** in **Settings** (or click **Refresh** in the SimBrief card) to display your route and 3D vertical weather profile.
-6. Open **Settings** (top right) to configure **ICON-EU**, **Snow Cover Injection**, **Persistent Ground Wetness**, **Volumetric Fog, Mist & Haze**, **Atmosphere & Sky Scattering**, **24h Historical Weather**, and cloud-shaping sliders:
+6. Open **Settings** (top right) to configure **ICON-EU**, **Snow Cover Injection**, **Persistent Ground Wetness**, **Volumetric Fog, Mist & Haze**, **Atmosphere & Sky Scattering**, **24h Historical Weather**, **Night Fog / Haze Behavior**, **Twilight Sky Darkening**, and cloud-shaping sliders:
    - **Cloud Scatter (default `100%`):** Controls the balance between broad frontal bands/decks (`0%`) and smaller convective cells (`100%`).
    - **Cell Blending (default `75%`):** Smooths transitions from one NWP grid cell to the next.
    - **Grid Smoothing (default `30%`):** Applies spatial smoothing across grid cells to reduce blocky edges, especially in overcast conditions.

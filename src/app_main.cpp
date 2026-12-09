@@ -37,7 +37,7 @@ constexpr UINT kTimerId = 1;
 constexpr UINT kMsgSimBriefDone = WM_APP + 101;
 constexpr UINT kMsgMapWxUpdated = WM_APP + 102;
 constexpr UINT kMsgUpdateDone = WM_APP + 103;
-constexpr char kAppVersion[] = "0.4.0";
+constexpr char kAppVersion[] = "0.4.1";
 constexpr WORD kAppIconId = 101;
 constexpr wchar_t kWndClass[] = L"ClearStreamWXWebViewClass";
 
@@ -314,7 +314,7 @@ bool winhttp_get_utf8(const std::wstring &host, const std::wstring &path, std::s
 {
     out_body.clear();
     out_err.clear();
-    HINTERNET hSess = WinHttpOpen(L"ClearStreamWX/0.4.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+    HINTERNET hSess = WinHttpOpen(L"ClearStreamWX/0.4.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
                                   WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSess)
     {
@@ -580,14 +580,14 @@ std::string build_telemetry_json(const cswx::SharedState *st, bool include_setti
         std::snprintf(
             sbuf, sizeof(sbuf),
             ",\"settings\":{\"dynamic_clouds\":%s,\"provider\":%u,\"icon_eu\":%s,\"inject_snow\":%s,"
-            "\"persistent_wetness\":%s,\"inject_fog\":%s,\"inject_atmosphere\":%s,\"remove_cirrus\":%s,"
+            "\"persistent_wetness\":%s,\"inject_fog\":%s,\"inject_atmosphere\":%s,"
             "\"night_fog_mode\":%u,\"twilight_darken\":%.3f,\"historical\":%s,\"scatter\":%.3f,\"cell_blend\":%.3f,"
             "\"grid_smooth\":%.3f,\"cloud_structure\":%.3f,\"vert_bleed\":%.3f,\"map_smooth\":%.3f,"
             "\"simbrief_user\":\"%s\"}",
             g_settings.dynamic_clouds ? "true" : "false", static_cast<unsigned>(g_settings.provider),
             g_settings.icon_eu ? "true" : "false", g_settings.inject_snow ? "true" : "false",
             g_settings.persistent_wetness ? "true" : "false", g_settings.inject_fog ? "true" : "false",
-            g_settings.inject_atmosphere ? "true" : "false", g_settings.remove_cirrus ? "true" : "false",
+            g_settings.inject_atmosphere ? "true" : "false",
             static_cast<unsigned>(g_settings.night_fog_mode), g_settings.twilight_darken,
             g_settings.historical ? "true" : "false",
             g_settings.scatter, g_settings.cell_blend, g_settings.grid_smooth, g_settings.cloud_structure,
@@ -712,8 +712,6 @@ void handle_ui_message(const std::string &msg)
             g_settings.inject_fog = bval;
         if (json_get_bool(msg, "inject_atmosphere", bval))
             g_settings.inject_atmosphere = bval;
-        if (json_get_bool(msg, "remove_cirrus", bval))
-            g_settings.remove_cirrus = bval;
         if (json_get_double(msg, "night_fog_mode", dval))
             g_settings.night_fog_mode = static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(dval)), 0, 2));
         if (json_get_double(msg, "twilight_darken", dval))
@@ -1098,7 +1096,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow)
     wc.lpszClassName = kWndClass;
     RegisterClassExW(&wc);
 
-    g_hwnd = CreateWindowExW(0, kWndClass, L"ClearStream WX v0.4.0",
+    g_hwnd = CreateWindowExW(0, kWndClass, L"ClearStream WX v0.4.1",
                              WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                              CW_USEDEFAULT, CW_USEDEFAULT, 1320, 820, nullptr, nullptr, hInst, nullptr);
     if (hIconBig)

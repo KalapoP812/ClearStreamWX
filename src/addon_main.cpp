@@ -111,9 +111,6 @@ std::mutex g_fog_param_mutex;
 cswx::FogOutput g_fog_target{};
 std::atomic<bool> g_has_pending_fog_cbs{false};
 std::atomic<bool> g_fog_logged_patch{false};
-std::atomic<bool> g_has_pending_cirrus_cbs{false};
-std::atomic<bool> g_cirrus_logged_patch{false};
-std::atomic<bool> g_remove_cirrus_active{false};
 std::atomic<bool> g_has_pending_light_cbs{false};
 std::atomic<bool> g_light_logged_patch{false};
 std::atomic<bool> g_tracking_cb{false};
@@ -196,7 +193,6 @@ void sync_ipc()
                 g_wet_override_active.store(false, std::memory_order_release);
                 g_wet_target_bits.store(0u, std::memory_order_relaxed);
                 g_fog_override_active.store(false, std::memory_order_release);
-                g_remove_cirrus_active.store(false, std::memory_order_release);
                 update_tracking_cb();
                 changed = true;
                 log_msg("intent [restore]: companion app closed; restoring stock MSFS weather");
@@ -601,7 +597,6 @@ void sim_worker()
                 }
             }
 
-            g_remove_cirrus_active.store(session_on && s.dynamic_clouds && s.remove_cirrus, std::memory_order_release);
             // Atmosphere, Sky, Haze & Volumetric Fog (SkyAtmosphere CB injection, smooth global transitions)
             static ULONGLONG last_fog_log_ms = 0;
             static float prev_logged_vis = -1.0f;
@@ -809,7 +804,6 @@ reshade::api::device *g_wet_exec_dev = nullptr;
 std::unordered_map<uint64_t, std::vector<WetUploadTarget>> g_cmd_wet_uploads;
 std::vector<FrameWetCb> g_pending_wet_cbs;
 std::vector<FrameWetCb> g_pending_fog_cbs;
-std::vector<FrameWetCb> g_pending_cirrus_cbs;
 std::vector<FrameWetCb> g_pending_light_cbs;
 
 struct TrackedCbBuf
@@ -992,8 +986,6 @@ bool matches_target_cb_size(uint64_t sz, uint64_t s1, uint64_t s2, uint64_t s3, 
     if (s4 != 0 && sz == s4)
         return true;
     if (s5 != 0 && sz == s5)
-        return true;
-    if (sz >= 8192ULL && sz <= 12288ULL)
         return true;
     return false;
 }
@@ -1514,14 +1506,11 @@ void on_destroy_device(reshade::api::device *dev)
             g_cmd_wet_uploads.clear();
             g_pending_wet_cbs.clear();
             g_pending_fog_cbs.clear();
-            g_pending_cirrus_cbs.clear();
             g_pending_light_cbs.clear();
             g_has_pending_wet_cbs.store(false, std::memory_order_release);
             g_has_pending_fog_cbs.store(false, std::memory_order_release);
-            g_has_pending_cirrus_cbs.store(false, std::memory_order_release);
             g_has_pending_light_cbs.store(false, std::memory_order_release);
             g_fog_logged_patch.store(false, std::memory_order_relaxed);
-            g_cirrus_logged_patch.store(false, std::memory_order_relaxed);
             g_light_logged_patch.store(false, std::memory_order_relaxed);
         }
         g_last_cb1 = {};
@@ -1740,15 +1729,6 @@ void on_destroy_resource(reshade::api::device *dev, reshade::api::resource res)
                         g_pending_fog_cbs.end());
                     if (g_pending_fog_cbs.empty())
                         g_has_pending_fog_cbs.store(false, std::memory_order_release);
-                }
-                if (!g_pending_cirrus_cbs.empty())
-                {
-                    g_pending_cirrus_cbs.erase(
-                        std::remove_if(g_pending_cirrus_cbs.begin(), g_pending_cirrus_cbs.end(),
-                                       [&](const FrameWetCb &e) { return e.buf == res.handle; }),
-                        g_pending_cirrus_cbs.end());
-                    if (g_pending_cirrus_cbs.empty())
-                        g_has_pending_cirrus_cbs.store(false, std::memory_order_release);
                 }
                 if (!g_pending_light_cbs.empty())
                 {
@@ -2141,72 +2121,6 @@ void patch_fog_cbs_batch(reshade::api::device *dev, const std::vector<FrameWetCb
     }
 }
 
-void patch_cirrus_cbs_batch(reshade::api::device *dev, const std::vector<FrameWetCb> &cbs)
-{
-    if (!dev || cbs.empty())
-        return;
-    // CBufferUserConstant_Z (10528 bytes, 10752-byte CBV) in ch_volumetric_clouds_render:
-    //   User[9].x (off +144): stock procedural cirrus band altitude in meters (~8000..13000m).
-    //   Moving it to -10000m disables MSFS's stock live-weather cirrus layer cleanly.
-    constexpr uint64_t kCirrusAltOff = 9ULL * 16ULL;
-    constexpr float kDisableAlt = -10000.0f;
-    const size_t n = cbs.size();
-    for (size_t i = 0; i < n; ++i)
-    {
-        const uint64_t buf = cbs[i].buf;
-        if (buf == 0)
-            continue;
-        bool seen_buf = false;
-        for (size_t prev = 0; prev < i; ++prev)
-        {
-            if (cbs[prev].buf == buf)
-            {
-                seen_buf = true;
-                break;
-            }
-        }
-        if (seen_buf)
-            continue;
-
-        uint64_t min_off = cbs[i].offset;
-        uint64_t max_off = cbs[i].offset;
-        for (size_t j = i + 1; j < n; ++j)
-        {
-            if (cbs[j].buf == buf)
-            {
-                if (cbs[j].offset < min_off)
-                    min_off = cbs[j].offset;
-                if (cbs[j].offset > max_off)
-                    max_off = cbs[j].offset;
-            }
-        }
-
-        void *p_raw = nullptr;
-        if (!dev->map_buffer_region({ buf }, min_off + kCirrusAltOff, (max_off - min_off) + 4ULL,
-                                    reshade::api::map_access::read_write, &p_raw) ||
-            !p_raw)
-            continue;
-        uint8_t *base = static_cast<uint8_t *>(p_raw);
-        for (size_t j = i; j < n; ++j)
-        {
-            if (cbs[j].buf != buf)
-                continue;
-            uint8_t *dst = base + (cbs[j].offset - min_off);
-            float cur_alt = 0.0f;
-            std::memcpy(&cur_alt, dst, 4);
-            if (std::isfinite(cur_alt) && cur_alt >= 2000.0f && cur_alt <= 25000.0f)
-            {
-                std::memcpy(dst, &kDisableAlt, 4);
-                if (!g_cirrus_logged_patch.exchange(true, std::memory_order_relaxed))
-                {
-                    log_msg("stock MSFS cirrus disabled cleanly (User[9].x=%.0fm -> -10000m)", cur_alt);
-                }
-            }
-        }
-        dev->unmap_buffer_region({ buf });
-    }
-}
-
 void patch_twilight_light_cbs_batch(reshade::api::device *dev, const std::vector<FrameWetCb> &cbs, float sun_mul)
 {
     if (!dev || cbs.empty() || !(sun_mul > 0.0f && sun_mul < 0.995f))
@@ -2313,7 +2227,6 @@ bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, cons
                                    g_wet_override_active.load(std::memory_order_relaxed))
                                       ? g_wet_target_bits.load(std::memory_order_acquire)
                                       : 0u;
-        const bool cir_on = g_remove_cirrus_active.load(std::memory_order_relaxed);
         struct QueuedCbUpdate
         {
             uint64_t heap;
@@ -2322,10 +2235,8 @@ bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, cons
         };
         thread_local std::vector<QueuedCbUpdate> tl_updates;
         thread_local std::vector<FrameWetCb> tl_wet_cbs;
-        thread_local std::vector<FrameWetCb> tl_cir_upd_cbs;
         tl_updates.clear();
         tl_wet_cbs.clear();
-        tl_cir_upd_cbs.clear();
 
         for (uint32_t i = 0; i < count; ++i)
         {
@@ -2359,8 +2270,6 @@ bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, cons
                     tl_updates.push_back({ heap.handle, base_off + k, { br[k].buffer.handle, br[k].offset, br[k].size } });
                     if (wet_bits != 0 && br[k].size == s5)
                         tl_wet_cbs.push_back({ br[k].buffer.handle, br[k].offset });
-                    if (cir_on && br[k].size >= 8192ULL && br[k].size <= 12288ULL)
-                        tl_cir_upd_cbs.push_back({ br[k].buffer.handle, br[k].offset });
                 }
                 else if (is_known_cb_heap(heap.handle))
                 {
@@ -2373,9 +2282,7 @@ bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, cons
             return false;
 
         thread_local std::vector<FrameWetCb> tl_wet_valid;
-        thread_local std::vector<FrameWetCb> tl_cir_valid;
         tl_wet_valid.clear();
-        tl_cir_valid.clear();
         {
             const std::lock_guard lock(g_cb_mutex);
             uint64_t last_h = 0;
@@ -2406,32 +2313,16 @@ bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, cons
                     }
                 }
             }
-            if (!tl_cir_upd_cbs.empty())
-            {
-                for (const auto &c : tl_cir_upd_cbs)
-                {
-                    const auto bit = g_cb_buf_info.find(c.buf);
-                    if (bit != g_cb_buf_info.end() && bit->second.is_upload && c.offset + 148ULL <= bit->second.bytes)
-                        tl_cir_valid.push_back(c);
-                }
-            }
         }
-        if (!tl_wet_valid.empty() || !tl_cir_valid.empty())
+        if (!tl_wet_valid.empty())
         {
             const std::lock_guard wlock(g_wet_exec_mutex);
-            if (!tl_wet_valid.empty() && dev == g_wet_exec_dev)
+            if (dev == g_wet_exec_dev)
             {
                 if (g_pending_wet_cbs.size() > 4096u)
                     g_pending_wet_cbs.erase(g_pending_wet_cbs.begin(), g_pending_wet_cbs.begin() + 2048);
                 g_pending_wet_cbs.insert(g_pending_wet_cbs.end(), tl_wet_valid.begin(), tl_wet_valid.end());
                 g_has_pending_wet_cbs.store(true, std::memory_order_release);
-            }
-            if (!tl_cir_valid.empty() && (dev == g_upload_dev || dev == g_wet_exec_dev))
-            {
-                if (g_pending_cirrus_cbs.size() > 512u)
-                    g_pending_cirrus_cbs.erase(g_pending_cirrus_cbs.begin(), g_pending_cirrus_cbs.begin() + 256);
-                g_pending_cirrus_cbs.insert(g_pending_cirrus_cbs.end(), tl_cir_valid.begin(), tl_cir_valid.end());
-                g_has_pending_cirrus_cbs.store(true, std::memory_order_release);
             }
         }
         return false;
@@ -2940,27 +2831,7 @@ void on_execute_command_list(reshade::api::command_queue *queue, reshade::api::c
         }
     }
 
-    // 1b. Stock MSFS Cirrus suppression (UserConstant_Z drain-once batch)
-    if (g_remove_cirrus_active.load(std::memory_order_acquire) &&
-        g_has_pending_cirrus_cbs.load(std::memory_order_acquire))
-    {
-        reshade::api::device *dev = queue->get_device();
-        if (dev)
-        {
-            thread_local std::vector<FrameWetCb> tl_cir_snap;
-            tl_cir_snap.clear();
-            {
-                const std::lock_guard wlock(g_wet_exec_mutex);
-                if (!g_pending_cirrus_cbs.empty() && (dev == g_upload_dev || dev == g_wet_exec_dev))
-                    tl_cir_snap.swap(g_pending_cirrus_cbs);
-                g_has_pending_cirrus_cbs.store(false, std::memory_order_release);
-            }
-            if (!tl_cir_snap.empty())
-                patch_cirrus_cbs_batch(dev, tl_cir_snap);
-        }
-    }
-
-    // 1c. Neutral twilight sky brightness scaling (LightCB drain-once, never double-multiplied)
+    // 1b. Neutral twilight sky brightness scaling (LightCB drain-once, never double-multiplied)
     if (g_fog_override_active.load(std::memory_order_acquire) &&
         g_has_pending_light_cbs.load(std::memory_order_acquire))
     {
@@ -4800,11 +4671,7 @@ void handle_atmo_table(reshade::api::command_list *cmd, const BoundSlot &cb_tbl)
         return;
 
     thread_local std::vector<FrameWetCb> tl_cands;
-    thread_local std::vector<FrameWetCb> tl_cir_cands;
     tl_cands.clear();
-    tl_cir_cands.clear();
-    const bool want_fog = g_fog_override_active.load(std::memory_order_acquire);
-    const bool want_cir = g_remove_cirrus_active.load(std::memory_order_acquire);
     {
         const std::lock_guard cblock(g_cb_mutex);
         const auto hit = g_cb_heap_slots.find(cb_tbl.heap);
@@ -4813,42 +4680,12 @@ void handle_atmo_table(reshade::api::command_list *cmd, const BoundSlot &cb_tbl)
         for (uint32_t k = 0; k < 6u; ++k)
         {
             CbBinding b{};
-            if (!hit->second.get(cb_tbl.offset + k, b) || b.buf == 0)
+            if (!hit->second.get(cb_tbl.offset + k, b) || b.buf == 0 || b.size != 256ULL)
                 continue;
-            if (want_fog && b.size == 256ULL)
-            {
-                const auto bit = g_cb_buf_info.find(b.buf);
-                if (bit != g_cb_buf_info.end() && bit->second.is_upload && b.offset + 96ULL <= bit->second.bytes)
-                    tl_cands.push_back({ b.buf, b.offset });
-            }
-            else if (want_cir && b.size >= 8192ULL && b.size <= 12288ULL)
-            {
-                const auto bit = g_cb_buf_info.find(b.buf);
-                if (bit != g_cb_buf_info.end() && bit->second.is_upload && b.offset + 148ULL <= bit->second.bytes)
-                    tl_cir_cands.push_back({ b.buf, b.offset });
-            }
+            const auto bit = g_cb_buf_info.find(b.buf);
+            if (bit != g_cb_buf_info.end() && bit->second.is_upload && b.offset + 96ULL <= bit->second.bytes)
+                tl_cands.push_back({ b.buf, b.offset });
         }
-    }
-    if (!tl_cir_cands.empty())
-    {
-        patch_cirrus_cbs_batch(cmd->get_device(), tl_cir_cands);
-        const std::lock_guard wlock(g_wet_exec_mutex);
-        for (const auto &c : tl_cir_cands)
-        {
-            bool exists = false;
-            for (const auto &e : g_pending_cirrus_cbs)
-            {
-                if (e.buf == c.buf && e.offset == c.offset)
-                {
-                    exists = true;
-                    break;
-                }
-            }
-            if (!exists && g_pending_cirrus_cbs.size() < 32u)
-                g_pending_cirrus_cbs.push_back(c);
-        }
-        if (!g_pending_cirrus_cbs.empty())
-            g_has_pending_cirrus_cbs.store(true, std::memory_order_release);
     }
     if (tl_cands.empty())
         return;
@@ -4942,9 +4779,7 @@ bool on_dispatch(reshade::api::command_list *cmd, uint32_t gx, uint32_t gy, uint
     {
         if (cmd_native == tl_snow_cmd || cmd_native == g_active_snow_cmd.load(std::memory_order_relaxed))
             return handle_snow_dispatch(cmd, cmd_native, gx, gy, gz);
-        if (cmd_native == tl_atmo_cmd &&
-            (g_fog_override_active.load(std::memory_order_acquire) ||
-             g_remove_cirrus_active.load(std::memory_order_acquire)))
+        if (cmd_native == tl_atmo_cmd && g_fog_override_active.load(std::memory_order_acquire))
             handle_atmo_dispatch(cmd, cmd_native);
         return false;
     }
@@ -5453,9 +5288,9 @@ bool on_dispatch(reshade::api::command_list *cmd, uint32_t gx, uint32_t gy, uint
 }
 } // namespace
 
-extern "C" __declspec(dllexport) const char *NAME = "ClearStream WX v0.4.0";
+extern "C" __declspec(dllexport) const char *NAME = "ClearStream WX v0.4.1";
 extern "C" __declspec(dllexport) const char *DESCRIPTION =
-    "Standalone NOAA GFS and DWD ICON Live Weather injector for MSFS 2024 (v0.4.0 beta)";
+    "Standalone NOAA GFS and DWD ICON Live Weather injector for MSFS 2024 (v0.4.1 beta)";
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
 {
@@ -5476,7 +5311,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
             g_last_seq = 1;
             g_dyn_enabled.store(g_settings.dynamic_clouds, std::memory_order_relaxed);
         }
-        log_msg("ClearStream WX v0.4.0 loaded");
+        log_msg("ClearStream WX v0.4.1 loaded");
 
         auto provider_log = [](const std::string &m) {
             log_msg("%s", m.c_str());

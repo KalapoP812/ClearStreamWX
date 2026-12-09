@@ -1312,7 +1312,7 @@ bool fetch_icon_vertical(HINTERNET hSess, bool eu, const std::string &run_tag, i
 
 void worker()
 {
-    HINTERNET hSess = WinHttpOpen(L"ClearStreamWX-Map/0.4.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+    HINTERNET hSess = WinHttpOpen(L"ClearStreamWX-Map/0.4.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
                                   WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSess)
         return;
