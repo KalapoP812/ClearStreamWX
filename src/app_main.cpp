@@ -580,13 +580,15 @@ std::string build_telemetry_json(const cswx::SharedState *st, bool include_setti
         std::snprintf(
             sbuf, sizeof(sbuf),
             ",\"settings\":{\"dynamic_clouds\":%s,\"provider\":%u,\"icon_eu\":%s,\"inject_snow\":%s,"
-            "\"persistent_wetness\":%s,\"inject_fog\":%s,\"inject_atmosphere\":%s,\"night_fog_mode\":%u,\"historical\":%s,\"scatter\":%.3f,\"cell_blend\":%.3f,"
+            "\"persistent_wetness\":%s,\"inject_fog\":%s,\"inject_atmosphere\":%s,\"remove_cirrus\":%s,"
+            "\"night_fog_mode\":%u,\"twilight_darken\":%.3f,\"historical\":%s,\"scatter\":%.3f,\"cell_blend\":%.3f,"
             "\"grid_smooth\":%.3f,\"cloud_structure\":%.3f,\"vert_bleed\":%.3f,\"map_smooth\":%.3f,"
             "\"simbrief_user\":\"%s\"}",
             g_settings.dynamic_clouds ? "true" : "false", static_cast<unsigned>(g_settings.provider),
             g_settings.icon_eu ? "true" : "false", g_settings.inject_snow ? "true" : "false",
             g_settings.persistent_wetness ? "true" : "false", g_settings.inject_fog ? "true" : "false",
-            g_settings.inject_atmosphere ? "true" : "false", static_cast<unsigned>(g_settings.night_fog_mode),
+            g_settings.inject_atmosphere ? "true" : "false", g_settings.remove_cirrus ? "true" : "false",
+            static_cast<unsigned>(g_settings.night_fog_mode), g_settings.twilight_darken,
             g_settings.historical ? "true" : "false",
             g_settings.scatter, g_settings.cell_blend, g_settings.grid_smooth, g_settings.cloud_structure,
             g_settings.vert_bleed, g_settings.map_smooth, json_escape(g_settings.simbrief_user).c_str());
@@ -710,8 +712,12 @@ void handle_ui_message(const std::string &msg)
             g_settings.inject_fog = bval;
         if (json_get_bool(msg, "inject_atmosphere", bval))
             g_settings.inject_atmosphere = bval;
+        if (json_get_bool(msg, "remove_cirrus", bval))
+            g_settings.remove_cirrus = bval;
         if (json_get_double(msg, "night_fog_mode", dval))
             g_settings.night_fog_mode = static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(dval)), 0, 2));
+        if (json_get_double(msg, "twilight_darken", dval))
+            g_settings.twilight_darken = std::clamp(static_cast<float>(dval), 0.0f, 1.0f);
         if (json_get_bool(msg, "historical", bval))
             g_settings.historical = bval;
         if (json_get_double(msg, "scatter", dval))

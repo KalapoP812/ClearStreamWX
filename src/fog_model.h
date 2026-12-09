@@ -27,6 +27,7 @@ struct FogInput
     bool enable_fog = true;      // Patch Mie volumetric fog/mist/haze
     bool enable_atmo = true;     // Patch Rayleigh, Ozone, and Angstrom spectral haze
     uint32_t night_fog_mode = 0; // 0 = Stock Blend, 1 = Balanced, 2 = Full Physical
+    float twilight_darken = 0.5f;// 0..1 twilight sky darkening strength (after sunset / before sunrise)
     bool force_snap = false;     // Snap immediately on provider switch / session start
 };
 
@@ -44,6 +45,7 @@ struct FogOutput
     float mie_ext_rgb[3] = {};       // CBufferSkyAtmosphereConstant_Z reg[3].xyz (km^-1)
     float mie_exp_scale = -0.83333f; // CBufferSkyAtmosphereConstant_Z reg[4].w (-1.0 / scale_height_km)
     float mie_phase_g = 0.76f;       // CBufferSkyAtmosphereConstant_Z reg[1].w
+    float twilight_sun_mul = 1.0f;   // Neutral luminance multiplier for CBufferLightConstant_Z[1].xyz at twilight
 };
 
 // Climatological total ozone column (Dobson Units) by latitude and day-of-year:
@@ -271,6 +273,13 @@ public:
             out.ozone_rgb[c] = kRefOzoneRgb[c] * oz_scale;
             out.rayleigh_rgb[c] = kRefRayleighRgb[c];
         }
+
+        // Neutral twilight brightness reduction (scales CBufferLightConstant_Z[1].xyz sun illuminance uniformly
+        // after sunset / before sunrise, lowering sky brightness without shifting color toward blue).
+        const float twi_strength = std::clamp(in.twilight_darken, 0.0f, 1.0f);
+        const float twi_u = static_cast<float>(std::clamp((0.01 - sin_el) / 0.15, 0.0, 1.0));
+        const float twi_s = twi_u * twi_u * (3.0f - 2.0f * twi_u);
+        out.twilight_sun_mul = 1.0f - (0.88f * twi_strength) * twi_s;
 
         out.active = true;
         out.patch_atmo = in.enable_atmo;

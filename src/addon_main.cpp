@@ -111,6 +111,11 @@ std::mutex g_fog_param_mutex;
 cswx::FogOutput g_fog_target{};
 std::atomic<bool> g_has_pending_fog_cbs{false};
 std::atomic<bool> g_fog_logged_patch{false};
+std::atomic<bool> g_has_pending_cirrus_cbs{false};
+std::atomic<bool> g_cirrus_logged_patch{false};
+std::atomic<bool> g_remove_cirrus_active{false};
+std::atomic<bool> g_has_pending_light_cbs{false};
+std::atomic<bool> g_light_logged_patch{false};
 std::atomic<bool> g_tracking_cb{false};
 std::atomic<int> g_sim_cam_state{0};
 std::atomic<double> g_plane_lat{NAN};
@@ -191,6 +196,7 @@ void sync_ipc()
                 g_wet_override_active.store(false, std::memory_order_release);
                 g_wet_target_bits.store(0u, std::memory_order_relaxed);
                 g_fog_override_active.store(false, std::memory_order_release);
+                g_remove_cirrus_active.store(false, std::memory_order_release);
                 update_tracking_cb();
                 changed = true;
                 log_msg("intent [restore]: companion app closed; restoring stock MSFS weather");
@@ -595,12 +601,14 @@ void sim_worker()
                 }
             }
 
+            g_remove_cirrus_active.store(session_on && s.dynamic_clouds && s.remove_cirrus, std::memory_order_release);
             // Atmosphere, Sky, Haze & Volumetric Fog (SkyAtmosphere CB injection, smooth global transitions)
             static ULONGLONG last_fog_log_ms = 0;
             static float prev_logged_vis = -1.0f;
             static bool prev_fog_active = false;
             static cswx::Provider prev_fog_prov = cswx::Provider::DwdIcon;
             static uint32_t prev_night_fog_mode = 0;
+            static float prev_twilight_darken = -1.0f;
             if (session_on && s.dynamic_clouds && (s.inject_fog || s.inject_atmosphere) && std::isfinite(use_lat) &&
                 std::isfinite(use_lon))
             {
@@ -608,8 +616,10 @@ void sim_worker()
                 fin.enable_fog = s.inject_fog;
                 fin.enable_atmo = s.inject_atmosphere;
                 fin.night_fog_mode = s.night_fog_mode;
+                fin.twilight_darken = s.twilight_darken;
                 fin.force_snap = !prev_fog_active || (prev_fog_prov != s.provider) ||
-                                 (prev_night_fog_mode != s.night_fog_mode);
+                                 (prev_night_fog_mode != s.night_fog_mode) ||
+                                 (std::abs(prev_twilight_darken - s.twilight_darken) > 0.005f);
                 if (s.inject_fog)
                 {
                     if (s.provider == cswx::Provider::DwdIcon)
@@ -645,6 +655,7 @@ void sim_worker()
                     prev_fog_active = true;
                     prev_fog_prov = s.provider;
                     prev_night_fog_mode = s.night_fog_mode;
+                    prev_twilight_darken = s.twilight_darken;
                     const double wall_s = static_cast<double>(GetTickCount64()) * 0.001;
                     const int64_t eff_utc = (utc > 0) ? utc : static_cast<int64_t>(std::time(nullptr));
                     const cswx::FogOutput fo = g_fog_tracker.update(use_lat, use_lon, eff_utc, wall_s, fin);
@@ -798,6 +809,8 @@ reshade::api::device *g_wet_exec_dev = nullptr;
 std::unordered_map<uint64_t, std::vector<WetUploadTarget>> g_cmd_wet_uploads;
 std::vector<FrameWetCb> g_pending_wet_cbs;
 std::vector<FrameWetCb> g_pending_fog_cbs;
+std::vector<FrameWetCb> g_pending_cirrus_cbs;
+std::vector<FrameWetCb> g_pending_light_cbs;
 
 struct TrackedCbBuf
 {
@@ -979,6 +992,8 @@ bool matches_target_cb_size(uint64_t sz, uint64_t s1, uint64_t s2, uint64_t s3, 
     if (s4 != 0 && sz == s4)
         return true;
     if (s5 != 0 && sz == s5)
+        return true;
+    if (sz >= 8192ULL && sz <= 12288ULL)
         return true;
     return false;
 }
@@ -1315,7 +1330,7 @@ void on_init_pipeline(reshade::api::device *, reshade::api::pipeline_layout, uin
                 static constexpr const char *kAtmoMarkers[] = {
                     "ch_camera_volume",       "ch_transmittance_lut",   "ch_multi_scatt", "ch_sky_view",
                     "ch_atmosphereLight",     "ch_sky",                 "ph_globalCloudAtmospherics",
-                    "ch_sunMoonExtinctionMap", "ch_volumetric_clouds_render",
+                    "ch_sunMoonExtinctionMap", "ch_volumetric_clouds_render", "ch_cloudLightMap",
                 };
                 for (const char *mk : kAtmoMarkers)
                 {
@@ -1499,9 +1514,15 @@ void on_destroy_device(reshade::api::device *dev)
             g_cmd_wet_uploads.clear();
             g_pending_wet_cbs.clear();
             g_pending_fog_cbs.clear();
+            g_pending_cirrus_cbs.clear();
+            g_pending_light_cbs.clear();
             g_has_pending_wet_cbs.store(false, std::memory_order_release);
             g_has_pending_fog_cbs.store(false, std::memory_order_release);
+            g_has_pending_cirrus_cbs.store(false, std::memory_order_release);
+            g_has_pending_light_cbs.store(false, std::memory_order_release);
             g_fog_logged_patch.store(false, std::memory_order_relaxed);
+            g_cirrus_logged_patch.store(false, std::memory_order_relaxed);
+            g_light_logged_patch.store(false, std::memory_order_relaxed);
         }
         g_last_cb1 = {};
         g_last_cb2 = {};
@@ -1719,6 +1740,24 @@ void on_destroy_resource(reshade::api::device *dev, reshade::api::resource res)
                         g_pending_fog_cbs.end());
                     if (g_pending_fog_cbs.empty())
                         g_has_pending_fog_cbs.store(false, std::memory_order_release);
+                }
+                if (!g_pending_cirrus_cbs.empty())
+                {
+                    g_pending_cirrus_cbs.erase(
+                        std::remove_if(g_pending_cirrus_cbs.begin(), g_pending_cirrus_cbs.end(),
+                                       [&](const FrameWetCb &e) { return e.buf == res.handle; }),
+                        g_pending_cirrus_cbs.end());
+                    if (g_pending_cirrus_cbs.empty())
+                        g_has_pending_cirrus_cbs.store(false, std::memory_order_release);
+                }
+                if (!g_pending_light_cbs.empty())
+                {
+                    g_pending_light_cbs.erase(
+                        std::remove_if(g_pending_light_cbs.begin(), g_pending_light_cbs.end(),
+                                       [&](const FrameWetCb &e) { return e.buf == res.handle; }),
+                        g_pending_light_cbs.end());
+                    if (g_pending_light_cbs.empty())
+                        g_has_pending_light_cbs.store(false, std::memory_order_release);
                 }
             }
             if (g_cb_buf_info.empty())
@@ -2102,6 +2141,160 @@ void patch_fog_cbs_batch(reshade::api::device *dev, const std::vector<FrameWetCb
     }
 }
 
+void patch_cirrus_cbs_batch(reshade::api::device *dev, const std::vector<FrameWetCb> &cbs)
+{
+    if (!dev || cbs.empty())
+        return;
+    // CBufferUserConstant_Z (10528 bytes, 10752-byte CBV) in ch_volumetric_clouds_render:
+    //   User[9].x (off +144): stock procedural cirrus band altitude in meters (~8000..13000m).
+    //   Moving it to -10000m disables MSFS's stock live-weather cirrus layer cleanly.
+    constexpr uint64_t kCirrusAltOff = 9ULL * 16ULL;
+    constexpr float kDisableAlt = -10000.0f;
+    const size_t n = cbs.size();
+    for (size_t i = 0; i < n; ++i)
+    {
+        const uint64_t buf = cbs[i].buf;
+        if (buf == 0)
+            continue;
+        bool seen_buf = false;
+        for (size_t prev = 0; prev < i; ++prev)
+        {
+            if (cbs[prev].buf == buf)
+            {
+                seen_buf = true;
+                break;
+            }
+        }
+        if (seen_buf)
+            continue;
+
+        uint64_t min_off = cbs[i].offset;
+        uint64_t max_off = cbs[i].offset;
+        for (size_t j = i + 1; j < n; ++j)
+        {
+            if (cbs[j].buf == buf)
+            {
+                if (cbs[j].offset < min_off)
+                    min_off = cbs[j].offset;
+                if (cbs[j].offset > max_off)
+                    max_off = cbs[j].offset;
+            }
+        }
+
+        void *p_raw = nullptr;
+        if (!dev->map_buffer_region({ buf }, min_off + kCirrusAltOff, (max_off - min_off) + 4ULL,
+                                    reshade::api::map_access::read_write, &p_raw) ||
+            !p_raw)
+            continue;
+        uint8_t *base = static_cast<uint8_t *>(p_raw);
+        for (size_t j = i; j < n; ++j)
+        {
+            if (cbs[j].buf != buf)
+                continue;
+            uint8_t *dst = base + (cbs[j].offset - min_off);
+            float cur_alt = 0.0f;
+            std::memcpy(&cur_alt, dst, 4);
+            if (std::isfinite(cur_alt) && cur_alt >= 2000.0f && cur_alt <= 25000.0f)
+            {
+                std::memcpy(dst, &kDisableAlt, 4);
+                if (!g_cirrus_logged_patch.exchange(true, std::memory_order_relaxed))
+                {
+                    log_msg("stock MSFS cirrus disabled cleanly (User[9].x=%.0fm -> -10000m)", cur_alt);
+                }
+            }
+        }
+        dev->unmap_buffer_region({ buf });
+    }
+}
+
+void patch_twilight_light_cbs_batch(reshade::api::device *dev, const std::vector<FrameWetCb> &cbs, float sun_mul)
+{
+    if (!dev || cbs.empty() || !(sun_mul > 0.0f && sun_mul < 0.995f))
+        return;
+    // CBufferLightConstant_Z (176 bytes, 256-byte CBV) in SkyAtmosphere passes:
+    //   reg[0].xyz (off +0):  sun_dir (unit vector) [fingerprint]
+    //   reg[1].xyz (off +16): sun_illuminance_rgb   [neutral brightness scale]
+    //   reg[2].xyz (off +32): moon_dir (unit vector) [fingerprint]
+    constexpr uint64_t kLightMapEnd = 48ULL;
+    const size_t n = cbs.size();
+    for (size_t i = 0; i < n; ++i)
+    {
+        const uint64_t buf = cbs[i].buf;
+        if (buf == 0)
+            continue;
+        bool seen_buf = false;
+        for (size_t prev = 0; prev < i; ++prev)
+        {
+            if (cbs[prev].buf == buf)
+            {
+                seen_buf = true;
+                break;
+            }
+        }
+        if (seen_buf)
+            continue;
+
+        uint64_t min_off = cbs[i].offset;
+        uint64_t max_off = cbs[i].offset;
+        for (size_t j = i + 1; j < n; ++j)
+        {
+            if (cbs[j].buf == buf)
+            {
+                if (cbs[j].offset < min_off)
+                    min_off = cbs[j].offset;
+                if (cbs[j].offset > max_off)
+                    max_off = cbs[j].offset;
+            }
+        }
+
+        void *p_raw = nullptr;
+        if (!dev->map_buffer_region({ buf }, min_off, (max_off - min_off) + kLightMapEnd,
+                                    reshade::api::map_access::read_write, &p_raw) ||
+            !p_raw)
+            continue;
+        uint8_t *base = static_cast<uint8_t *>(p_raw);
+        for (size_t j = i; j < n; ++j)
+        {
+            if (cbs[j].buf != buf)
+                continue;
+            bool dup_off = false;
+            for (size_t prev = i; prev < j; ++prev)
+            {
+                if (cbs[prev].buf == buf && cbs[prev].offset == cbs[j].offset)
+                {
+                    dup_off = true;
+                    break;
+                }
+            }
+            if (dup_off)
+                continue;
+
+            uint8_t *cb = base + (cbs[j].offset - min_off);
+            float sdir[3] = {}, scol[3] = {}, mdir[3] = {};
+            std::memcpy(sdir, cb + 0ULL, 12);
+            std::memcpy(scol, cb + 16ULL, 12);
+            std::memcpy(mdir, cb + 32ULL, 12);
+            const float slen2 = sdir[0] * sdir[0] + sdir[1] * sdir[1] + sdir[2] * sdir[2];
+            const float mlen2 = mdir[0] * mdir[0] + mdir[1] * mdir[1] + mdir[2] * mdir[2];
+            if (!(slen2 >= 0.96f && slen2 <= 1.04f && mlen2 >= 0.96f && mlen2 <= 1.04f))
+                continue;
+            if (!(std::isfinite(scol[0]) && std::isfinite(scol[1]) && std::isfinite(scol[2]) &&
+                  scol[0] >= 0.0f && scol[1] >= 0.0f && scol[2] >= 0.0f && scol[0] < 1e6f))
+                continue;
+
+            scol[0] *= sun_mul;
+            scol[1] *= sun_mul;
+            scol[2] *= sun_mul;
+            std::memcpy(cb + 16ULL, scol, 12);
+            if (!g_light_logged_patch.exchange(true, std::memory_order_relaxed))
+            {
+                log_msg("twilight sky brightness patch active (LightCB[1].xyz *= %.2f)", sun_mul);
+            }
+        }
+        dev->unmap_buffer_region({ buf });
+    }
+}
+
 bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, const reshade::api::descriptor_table_update *updates)
 {
     const bool captured = !pre_capture_pending();
@@ -2120,6 +2313,7 @@ bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, cons
                                    g_wet_override_active.load(std::memory_order_relaxed))
                                       ? g_wet_target_bits.load(std::memory_order_acquire)
                                       : 0u;
+        const bool cir_on = g_remove_cirrus_active.load(std::memory_order_relaxed);
         struct QueuedCbUpdate
         {
             uint64_t heap;
@@ -2128,8 +2322,10 @@ bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, cons
         };
         thread_local std::vector<QueuedCbUpdate> tl_updates;
         thread_local std::vector<FrameWetCb> tl_wet_cbs;
+        thread_local std::vector<FrameWetCb> tl_cir_upd_cbs;
         tl_updates.clear();
         tl_wet_cbs.clear();
+        tl_cir_upd_cbs.clear();
 
         for (uint32_t i = 0; i < count; ++i)
         {
@@ -2163,6 +2359,8 @@ bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, cons
                     tl_updates.push_back({ heap.handle, base_off + k, { br[k].buffer.handle, br[k].offset, br[k].size } });
                     if (wet_bits != 0 && br[k].size == s5)
                         tl_wet_cbs.push_back({ br[k].buffer.handle, br[k].offset });
+                    if (cir_on && br[k].size >= 8192ULL && br[k].size <= 12288ULL)
+                        tl_cir_upd_cbs.push_back({ br[k].buffer.handle, br[k].offset });
                 }
                 else if (is_known_cb_heap(heap.handle))
                 {
@@ -2175,7 +2373,9 @@ bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, cons
             return false;
 
         thread_local std::vector<FrameWetCb> tl_wet_valid;
+        thread_local std::vector<FrameWetCb> tl_cir_valid;
         tl_wet_valid.clear();
+        tl_cir_valid.clear();
         {
             const std::lock_guard lock(g_cb_mutex);
             uint64_t last_h = 0;
@@ -2206,16 +2406,32 @@ bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, cons
                     }
                 }
             }
+            if (!tl_cir_upd_cbs.empty())
+            {
+                for (const auto &c : tl_cir_upd_cbs)
+                {
+                    const auto bit = g_cb_buf_info.find(c.buf);
+                    if (bit != g_cb_buf_info.end() && bit->second.is_upload && c.offset + 148ULL <= bit->second.bytes)
+                        tl_cir_valid.push_back(c);
+                }
+            }
         }
-        if (!tl_wet_valid.empty())
+        if (!tl_wet_valid.empty() || !tl_cir_valid.empty())
         {
             const std::lock_guard wlock(g_wet_exec_mutex);
-            if (dev == g_wet_exec_dev)
+            if (!tl_wet_valid.empty() && dev == g_wet_exec_dev)
             {
                 if (g_pending_wet_cbs.size() > 4096u)
                     g_pending_wet_cbs.erase(g_pending_wet_cbs.begin(), g_pending_wet_cbs.begin() + 2048);
                 g_pending_wet_cbs.insert(g_pending_wet_cbs.end(), tl_wet_valid.begin(), tl_wet_valid.end());
                 g_has_pending_wet_cbs.store(true, std::memory_order_release);
+            }
+            if (!tl_cir_valid.empty() && (dev == g_upload_dev || dev == g_wet_exec_dev))
+            {
+                if (g_pending_cirrus_cbs.size() > 512u)
+                    g_pending_cirrus_cbs.erase(g_pending_cirrus_cbs.begin(), g_pending_cirrus_cbs.begin() + 256);
+                g_pending_cirrus_cbs.insert(g_pending_cirrus_cbs.end(), tl_cir_valid.begin(), tl_cir_valid.end());
+                g_has_pending_cirrus_cbs.store(true, std::memory_order_release);
             }
         }
         return false;
@@ -2720,6 +2936,55 @@ void on_execute_command_list(reshade::api::command_queue *queue, reshade::api::c
                     fo = g_fog_target;
                 }
                 patch_fog_cbs_batch(dev, tl_fog_snap, fo);
+            }
+        }
+    }
+
+    // 1b. Stock MSFS Cirrus suppression (UserConstant_Z drain-once batch)
+    if (g_remove_cirrus_active.load(std::memory_order_acquire) &&
+        g_has_pending_cirrus_cbs.load(std::memory_order_acquire))
+    {
+        reshade::api::device *dev = queue->get_device();
+        if (dev)
+        {
+            thread_local std::vector<FrameWetCb> tl_cir_snap;
+            tl_cir_snap.clear();
+            {
+                const std::lock_guard wlock(g_wet_exec_mutex);
+                if (!g_pending_cirrus_cbs.empty() && (dev == g_upload_dev || dev == g_wet_exec_dev))
+                    tl_cir_snap.swap(g_pending_cirrus_cbs);
+                g_has_pending_cirrus_cbs.store(false, std::memory_order_release);
+            }
+            if (!tl_cir_snap.empty())
+                patch_cirrus_cbs_batch(dev, tl_cir_snap);
+        }
+    }
+
+    // 1c. Neutral twilight sky brightness scaling (LightCB drain-once, never double-multiplied)
+    if (g_fog_override_active.load(std::memory_order_acquire) &&
+        g_has_pending_light_cbs.load(std::memory_order_acquire))
+    {
+        reshade::api::device *dev = queue->get_device();
+        if (dev)
+        {
+            thread_local std::vector<FrameWetCb> tl_l_snap;
+            tl_l_snap.clear();
+            {
+                const std::lock_guard wlock(g_wet_exec_mutex);
+                if (!g_pending_light_cbs.empty() && (dev == g_upload_dev || dev == g_wet_exec_dev))
+                    tl_l_snap.swap(g_pending_light_cbs);
+                g_has_pending_light_cbs.store(false, std::memory_order_release);
+            }
+            if (!tl_l_snap.empty())
+            {
+                float sun_mul = 1.0f;
+                {
+                    const std::lock_guard flock(g_fog_param_mutex);
+                    if (g_fog_target.patch_atmo)
+                        sun_mul = g_fog_target.twilight_sun_mul;
+                }
+                if (sun_mul < 0.995f)
+                    patch_twilight_light_cbs_batch(dev, tl_l_snap, sun_mul);
             }
         }
     }
@@ -4535,7 +4800,11 @@ void handle_atmo_table(reshade::api::command_list *cmd, const BoundSlot &cb_tbl)
         return;
 
     thread_local std::vector<FrameWetCb> tl_cands;
+    thread_local std::vector<FrameWetCb> tl_cir_cands;
     tl_cands.clear();
+    tl_cir_cands.clear();
+    const bool want_fog = g_fog_override_active.load(std::memory_order_acquire);
+    const bool want_cir = g_remove_cirrus_active.load(std::memory_order_acquire);
     {
         const std::lock_guard cblock(g_cb_mutex);
         const auto hit = g_cb_heap_slots.find(cb_tbl.heap);
@@ -4544,14 +4813,42 @@ void handle_atmo_table(reshade::api::command_list *cmd, const BoundSlot &cb_tbl)
         for (uint32_t k = 0; k < 6u; ++k)
         {
             CbBinding b{};
-            if (!hit->second.get(cb_tbl.offset + k, b))
+            if (!hit->second.get(cb_tbl.offset + k, b) || b.buf == 0)
                 continue;
-            if (b.buf == 0 || b.size != 256ULL)
-                continue;
-            const auto bit = g_cb_buf_info.find(b.buf);
-            if (bit != g_cb_buf_info.end() && bit->second.is_upload && b.offset + 96ULL <= bit->second.bytes)
-                tl_cands.push_back({ b.buf, b.offset });
+            if (want_fog && b.size == 256ULL)
+            {
+                const auto bit = g_cb_buf_info.find(b.buf);
+                if (bit != g_cb_buf_info.end() && bit->second.is_upload && b.offset + 96ULL <= bit->second.bytes)
+                    tl_cands.push_back({ b.buf, b.offset });
+            }
+            else if (want_cir && b.size >= 8192ULL && b.size <= 12288ULL)
+            {
+                const auto bit = g_cb_buf_info.find(b.buf);
+                if (bit != g_cb_buf_info.end() && bit->second.is_upload && b.offset + 148ULL <= bit->second.bytes)
+                    tl_cir_cands.push_back({ b.buf, b.offset });
+            }
         }
+    }
+    if (!tl_cir_cands.empty())
+    {
+        patch_cirrus_cbs_batch(cmd->get_device(), tl_cir_cands);
+        const std::lock_guard wlock(g_wet_exec_mutex);
+        for (const auto &c : tl_cir_cands)
+        {
+            bool exists = false;
+            for (const auto &e : g_pending_cirrus_cbs)
+            {
+                if (e.buf == c.buf && e.offset == c.offset)
+                {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists && g_pending_cirrus_cbs.size() < 32u)
+                g_pending_cirrus_cbs.push_back(c);
+        }
+        if (!g_pending_cirrus_cbs.empty())
+            g_has_pending_cirrus_cbs.store(true, std::memory_order_release);
     }
     if (tl_cands.empty())
         return;
@@ -4584,6 +4881,25 @@ void handle_atmo_table(reshade::api::command_list *cmd, const BoundSlot &cb_tbl)
         }
         if (!g_pending_fog_cbs.empty())
             g_has_pending_fog_cbs.store(true, std::memory_order_release);
+        if (fo.patch_atmo && fo.twilight_sun_mul < 0.995f)
+        {
+            for (const auto &c : tl_cands)
+            {
+                bool exists = false;
+                for (const auto &e : g_pending_light_cbs)
+                {
+                    if (e.buf == c.buf && e.offset == c.offset)
+                    {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists && g_pending_light_cbs.size() < 64u)
+                    g_pending_light_cbs.push_back(c);
+            }
+            if (!g_pending_light_cbs.empty())
+                g_has_pending_light_cbs.store(true, std::memory_order_release);
+        }
     }
 }
 
@@ -4626,7 +4942,9 @@ bool on_dispatch(reshade::api::command_list *cmd, uint32_t gx, uint32_t gy, uint
     {
         if (cmd_native == tl_snow_cmd || cmd_native == g_active_snow_cmd.load(std::memory_order_relaxed))
             return handle_snow_dispatch(cmd, cmd_native, gx, gy, gz);
-        if (cmd_native == tl_atmo_cmd && g_fog_override_active.load(std::memory_order_acquire))
+        if (cmd_native == tl_atmo_cmd &&
+            (g_fog_override_active.load(std::memory_order_acquire) ||
+             g_remove_cirrus_active.load(std::memory_order_acquire)))
             handle_atmo_dispatch(cmd, cmd_native);
         return false;
     }

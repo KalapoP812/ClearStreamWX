@@ -259,6 +259,10 @@
               <input type="checkbox" id="chkAtmo" />
               <span>Atmosphere &amp; Sky Scattering (Rayleigh / Ozone)</span>
             </label>
+            <label class="check-item" for="chkRemoveCirrus">
+              <input type="checkbox" id="chkRemoveCirrus" />
+              <span>Remove Stock MSFS Cirrus Clouds</span>
+            </label>
             <label class="check-item" for="chkHistorical">
               <input type="checkbox" id="chkHistorical" />
               <span>24h Historical Weather (Follow Sim UTC)</span>
@@ -271,6 +275,11 @@
               <option value="1">Balanced (Moderate Night Haze)</option>
               <option value="2">Full Physical (Exact NWP Visibility)</option>
             </select>
+          </div>
+          <div class="slider-row" style="margin-top:8px">
+            <label for="sldTwilightDark">Twilight Sky Darkening</label>
+            <input type="range" id="sldTwilightDark" min="0" max="100" value="50" />
+            <span class="slider-val" id="valTwilightDark">50%</span>
           </div>
           <div class="utc-readout" id="utcReadout">Sim UTC: --</div>
         </div>

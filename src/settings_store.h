@@ -88,8 +88,12 @@ inline WeatherSettings load_settings_ini()
                 s.inject_fog = f > 0.0f;
             else if (key == "inject_atmosphere")
                 s.inject_atmosphere = f > 0.0f;
+            else if (key == "remove_cirrus")
+                s.remove_cirrus = f > 0.0f;
             else if (key == "night_fog_mode")
                 s.night_fog_mode = static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(f)), 0, 2));
+            else if (key == "twilight_darken")
+                s.twilight_darken = std::clamp(f, 0.0f, 1.0f);
             else if (key == "historical")
                 s.historical = f > 0.0f;
             else if (key == "scatter")
@@ -125,7 +129,9 @@ inline bool save_settings_ini(const WeatherSettings &s)
     out << "persistent_wetness = " << (s.persistent_wetness ? 1 : 0) << "\n";
     out << "inject_fog = " << (s.inject_fog ? 1 : 0) << "\n";
     out << "inject_atmosphere = " << (s.inject_atmosphere ? 1 : 0) << "\n";
+    out << "remove_cirrus = " << (s.remove_cirrus ? 1 : 0) << "\n";
     out << "night_fog_mode = " << s.night_fog_mode << "\n";
+    out << "twilight_darken = " << s.twilight_darken << "\n";
     out << "historical = " << (s.historical ? 1 : 0) << "\n";
     out << "scatter = " << s.scatter << "\n";
     out << "cell_blend = " << s.cell_blend << "\n";
@@ -201,7 +207,9 @@ public:
         view_->persistent_wetness = s.persistent_wetness ? 1u : 0u;
         view_->inject_fog = s.inject_fog ? 1u : 0u;
         view_->inject_atmosphere = s.inject_atmosphere ? 1u : 0u;
+        view_->remove_cirrus = s.remove_cirrus ? 1u : 0u;
         view_->night_fog_mode = std::min(s.night_fog_mode, 2u);
+        view_->twilight_darken = s.twilight_darken;
         view_->historical = s.historical ? 1u : 0u;
         view_->scatter = s.scatter;
         view_->cell_blend = s.cell_blend;
@@ -226,7 +234,9 @@ public:
         s.persistent_wetness = view_->persistent_wetness != 0;
         s.inject_fog = view_->inject_fog != 0;
         s.inject_atmosphere = view_->inject_atmosphere != 0;
+        s.remove_cirrus = view_->remove_cirrus != 0;
         s.night_fog_mode = std::min(view_->night_fog_mode, 2u);
+        s.twilight_darken = std::clamp(view_->twilight_darken, 0.0f, 1.0f);
         s.historical = view_->historical != 0;
         s.scatter = std::clamp(view_->scatter, 0.0f, 1.0f);
         s.cell_blend = std::clamp(view_->cell_blend, 0.0f, 1.0f);
