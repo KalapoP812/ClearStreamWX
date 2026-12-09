@@ -205,14 +205,31 @@ public:
             }
             water_mm_ = step_wetness_bucket(water_mm_, std::max(0.0f, in.rain_now_mmh), e_dry, dt_hours);
 
-            // Gently sync with upstream NWP history if flying horizontally into a wetter airmass
-            if (in.have_past_rain && dt_hours > 0.0)
+            // Distance-driven bidirectional spatial blending as the aircraft moves over new ground:
+            // Stationary (dist_km == 0) -> pure local rain + evaporation.
+            // Moving (flying/slewing)   -> smoothly transitions both dry->wet and wet->dry over ~3 km
+            //                              so arriving at a wet or dry area matches local conditions.
+            if (std::isfinite(last_lat_) && std::isfinite(last_lon_) && std::isfinite(lat_deg) && std::isfinite(lon_deg))
             {
-                const float hist_w = reconstruct_wetness_from_history(lat_deg, lon_deg, sim_utc_s, in);
-                if (hist_w > water_mm_)
+                const double dlat_km = (lat_deg - last_lat_) * 111.132;
+                const double cos_lat = std::max(0.1, std::cos(lat_deg * 0.017453292519943295));
+                const double dlon_km = (lon_deg - last_lon_) * 111.320 * cos_lat;
+                const double dist_km = std::hypot(dlat_km, dlon_km);
+                if (dist_km > 0.005)
                 {
-                    const float alpha = static_cast<float>(std::clamp(dt_hours * 1.5, 0.0, 0.15));
-                    water_mm_ += (hist_w - water_mm_) * alpha;
+                    if (in.have_past_rain)
+                    {
+                        const float hist_w = reconstruct_wetness_from_history(lat_deg, lon_deg, sim_utc_s, in);
+                        // Transition scale ~3.0 km so moving fast (jet/slew) arrives at exact local wetness
+                        const float alpha = static_cast<float>(1.0 - std::exp(-dist_km / 3.0));
+                        water_mm_ += (hist_w - water_mm_) * alpha;
+                    }
+                    else if (in.rain_now_mmh < 0.05f && water_mm_ > 0.0f)
+                    {
+                        // Providers without 6h history (e.g. GFS): gently dry out when flying far out of rain
+                        const float alpha = static_cast<float>(1.0 - std::exp(-dist_km / 10.0));
+                        water_mm_ *= (1.0f - alpha);
+                    }
                 }
             }
         }

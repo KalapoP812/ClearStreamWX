@@ -26,6 +26,7 @@ struct FogInput
     float sfc_cloud = 0.0f;      // Lowest-layer cloud cover (0..1, 0..~400m AGL) for radiation/advection fog
     bool enable_fog = true;      // Patch Mie volumetric fog/mist/haze
     bool enable_atmo = true;     // Patch Rayleigh, Ozone, and Angstrom spectral haze
+    uint32_t night_fog_mode = 0; // 0 = Stock Blend, 1 = Balanced, 2 = Full Physical
     bool force_snap = false;     // Snap immediately on provider switch / session start
 };
 
@@ -34,6 +35,7 @@ struct FogOutput
     bool active = false;
     bool patch_atmo = false;         // Write reg[0].xyz (ozone) & reg[1].xyz (Rayleigh)
     bool patch_mie = false;          // Write reg[1].w, reg[2].xyz, reg[3].xyz, reg[4].w (Mie fog/mist/haze)
+    float mie_blend = 1.0f;          // 0..1 blend between stock MSFS Mie (0) and ClearStream Mie (1)
     float vis_km = 24.0f;            // Effective meteorological visibility (km)
     float ozone_du = 300.0f;         // Climatological ozone column (Dobson Units)
     float ozone_rgb[3] = {};         // CBufferSkyAtmosphereConstant_Z reg[0].xyz (km^-1)
@@ -182,27 +184,36 @@ public:
         const float target_g = 0.76f + 0.08f * fog_frac;
         const float target_angstrom = 1.15f * (1.0f - fog_frac) + 0.05f * fog_frac;
 
-        // Night-time light-pollution preservation:
-        // MSFS 2024's aerial-perspective volume only scatters sun/moon light, while city light pollution glows
-        // behind its transmittance. High low-altitude extinction at night creates a dark black band along the
-        // horizon. Smoothly ease haze/mist extinction and raise scale height & albedo when the sun is below horizon.
         const double sin_el = fog_solar_elevation_sin(lat_deg, lon_deg, sim_utc_s);
         const float night_u = static_cast<float>(std::clamp((0.02 - sin_el) / 0.14, 0.0, 1.0));
         const float night_frac = night_u * night_u * (3.0f - 2.0f * night_u);  // smoothstep: 0=day, 1=night
+        float target_mie_blend = 1.0f;
         if (night_frac > 0.001f)
         {
-            // MSFS stock night extinction is ~0.004-0.014 km^-1; keeping night haze/mist near stock preserves
-            // glowing city light pollution on the horizon while keeping genuine thick fog (< 1.5 km) foggy.
-            const float night_cap = (target_vis_km < 1.2f) ? 1.8f : (target_vis_km < 2.5f ? 0.045f : 0.012f);
-            const float night_scale = (target_vis_km < 1.2f) ? 0.45f : (target_vis_km < 2.5f ? 0.18f : 0.10f);
-            const float night_ext = std::min(target_ext * night_scale, night_cap);
-            target_ext = target_ext + (night_ext - target_ext) * night_frac;
-            if (target_vis_km >= 1.2f)
+            if (in.night_fog_mode == 0u)
             {
-                const float night_sh = std::max(target_sh_km, 1.25f);
-                target_sh_km = target_sh_km + (night_sh - target_sh_km) * night_frac;
+                // Mode 0 (Stock Blend): smoothly yield to MSFS stock Mie haze at night (preserving city light
+                // pollution without over-clearing), while keeping genuine thick fog (< 2.5 km) active.
+                const float thick_keep = std::clamp((2.5f - target_vis_km) / 1.3f, 0.0f, 1.0f);
+                const float night_blend = 0.85f * thick_keep;
+                target_mie_blend = 1.0f + (night_blend - 1.0f) * night_frac;
+                target_albedo = target_albedo + (0.992f - target_albedo) * night_frac;
             }
-            target_albedo = target_albedo + (0.998f - target_albedo) * night_frac;
+            else if (in.night_fog_mode == 1u)
+            {
+                // Mode 1 (Balanced): moderate night haze with mild horizon darkening
+                const float night_cap = (target_vis_km < 1.2f) ? 2.5f : (target_vis_km < 3.0f ? 0.25f : 0.08f);
+                const float night_scale = (target_vis_km < 1.2f) ? 0.70f : (target_vis_km < 3.0f ? 0.50f : 0.35f);
+                const float night_ext = std::min(target_ext * night_scale, night_cap);
+                target_ext = target_ext + (night_ext - target_ext) * night_frac;
+                if (target_vis_km >= 1.2f)
+                {
+                    const float night_sh = std::max(target_sh_km, 1.05f);
+                    target_sh_km = target_sh_km + (night_sh - target_sh_km) * night_frac;
+                }
+                target_albedo = target_albedo + (0.995f - target_albedo) * night_frac;
+            }
+            // Mode 2 (Full Physical): keep unattenuated Koschmieder extinction & scale height at night
         }
 
         const bool geo_jump = initialized_ && (!std::isfinite(last_lat_) || !std::isfinite(lat_deg) ||
@@ -218,6 +229,7 @@ public:
             phase_g_ = target_g;
             angstrom_ = target_angstrom;
             ozone_du_ = target_ozone_du;
+            mie_blend_ = target_mie_blend;
             initialized_ = true;
         }
         else
@@ -233,6 +245,7 @@ public:
                 phase_g_ += (target_g - phase_g_) * alpha;
                 angstrom_ += (target_angstrom - angstrom_) * alpha;
                 ozone_du_ += (target_ozone_du - ozone_du_) * alpha;
+                mie_blend_ += (target_mie_blend - mie_blend_) * alpha;
             }
         }
 
@@ -262,6 +275,7 @@ public:
         out.active = true;
         out.patch_atmo = in.enable_atmo;
         out.patch_mie = in.enable_fog && in.valid;
+        out.mie_blend = std::clamp(mie_blend_, 0.0f, 1.0f);
         out.vis_km = std::clamp(3.912f / (ext + 0.015f), 0.25f, 50.0f);
         out.ozone_du = ozone_du_;
         out.mie_exp_scale = -1.0f / std::max(0.18f, scale_h_km_);
@@ -277,6 +291,7 @@ private:
     float phase_g_ = 0.76f;
     float angstrom_ = 1.1f;
     float ozone_du_ = 300.0f;
+    float mie_blend_ = 1.0f;
     double last_lat_ = 0.0;
     double last_lon_ = 0.0;
     double last_wall_s_ = 0.0;

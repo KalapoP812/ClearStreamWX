@@ -906,3 +906,26 @@ html, body {
   border-top: 1px solid rgba(110, 148, 198, 0.2);
   margin: 10px 0;
 }
+
+.select-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 8px;
+  font-size: 12.5px;
+  color: var(--text-main);
+}
+.select-input {
+  background: rgba(15, 23, 36, 0.95);
+  color: var(--text-main);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.select-input:focus {
+  outline: none;
+  border-color: #38bdf8;
+}

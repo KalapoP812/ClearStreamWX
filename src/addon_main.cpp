@@ -600,13 +600,16 @@ void sim_worker()
             static float prev_logged_vis = -1.0f;
             static bool prev_fog_active = false;
             static cswx::Provider prev_fog_prov = cswx::Provider::DwdIcon;
+            static uint32_t prev_night_fog_mode = 0;
             if (session_on && s.dynamic_clouds && (s.inject_fog || s.inject_atmosphere) && std::isfinite(use_lat) &&
                 std::isfinite(use_lon))
             {
                 cswx::FogInput fin{};
                 fin.enable_fog = s.inject_fog;
                 fin.enable_atmo = s.inject_atmosphere;
-                fin.force_snap = !prev_fog_active || (prev_fog_prov != s.provider);
+                fin.night_fog_mode = s.night_fog_mode;
+                fin.force_snap = !prev_fog_active || (prev_fog_prov != s.provider) ||
+                                 (prev_night_fog_mode != s.night_fog_mode);
                 if (s.inject_fog)
                 {
                     if (s.provider == cswx::Provider::DwdIcon)
@@ -641,6 +644,7 @@ void sim_worker()
                 {
                     prev_fog_active = true;
                     prev_fog_prov = s.provider;
+                    prev_night_fog_mode = s.night_fog_mode;
                     const double wall_s = static_cast<double>(GetTickCount64()) * 0.001;
                     const int64_t eff_utc = (utc > 0) ? utc : static_cast<int64_t>(std::time(nullptr));
                     const cswx::FogOutput fo = g_fog_tracker.update(use_lat, use_lon, eff_utc, wall_s, fin);
@@ -2052,12 +2056,38 @@ void patch_fog_cbs_batch(reshade::api::device *dev, const std::vector<FrameWetCb
                 std::memcpy(cb + 0ULL, fog.ozone_rgb, 12);
                 std::memcpy(cb + 16ULL, fog.rayleigh_rgb, 12);
             }
-            if (fog.patch_mie)
+            if (fog.patch_mie && fog.mie_blend > 0.001f)
             {
-                std::memcpy(cb + 28ULL, &fog.mie_phase_g, 4);
-                std::memcpy(cb + 32ULL, fog.mie_scat_rgb, 12);
-                std::memcpy(cb + 48ULL, fog.mie_ext_rgb, 12);
-                std::memcpy(cb + 76ULL, &fog.mie_exp_scale, 4);
+                if (fog.mie_blend >= 0.999f)
+                {
+                    std::memcpy(cb + 28ULL, &fog.mie_phase_g, 4);
+                    std::memcpy(cb + 32ULL, fog.mie_scat_rgb, 12);
+                    std::memcpy(cb + 48ULL, fog.mie_ext_rgb, 12);
+                    std::memcpy(cb + 76ULL, &fog.mie_exp_scale, 4);
+                }
+                else
+                {
+                    const float b = fog.mie_blend;
+                    float st_g = 0.76f, st_sh = -0.83333f;
+                    float st_scat[3] = {}, st_ext[3] = {};
+                    std::memcpy(&st_g, cb + 28ULL, 4);
+                    std::memcpy(st_scat, cb + 32ULL, 12);
+                    std::memcpy(st_ext, cb + 48ULL, 12);
+                    std::memcpy(&st_sh, cb + 76ULL, 4);
+
+                    const float bl_g = st_g + (fog.mie_phase_g - st_g) * b;
+                    const float bl_sh = st_sh + (fog.mie_exp_scale - st_sh) * b;
+                    float bl_scat[3], bl_ext[3];
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        bl_scat[c] = st_scat[c] + (fog.mie_scat_rgb[c] - st_scat[c]) * b;
+                        bl_ext[c] = st_ext[c] + (fog.mie_ext_rgb[c] - st_ext[c]) * b;
+                    }
+                    std::memcpy(cb + 28ULL, &bl_g, 4);
+                    std::memcpy(cb + 32ULL, bl_scat, 12);
+                    std::memcpy(cb + 48ULL, bl_ext, 12);
+                    std::memcpy(cb + 76ULL, &bl_sh, 4);
+                }
             }
 
             if (!g_fog_logged_patch.exchange(true, std::memory_order_relaxed))
@@ -2182,8 +2212,8 @@ bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, cons
             const std::lock_guard wlock(g_wet_exec_mutex);
             if (dev == g_wet_exec_dev)
             {
-                if (g_pending_wet_cbs.size() + tl_wet_valid.size() > 2048u)
-                    g_pending_wet_cbs.clear();
+                if (g_pending_wet_cbs.size() > 4096u)
+                    g_pending_wet_cbs.erase(g_pending_wet_cbs.begin(), g_pending_wet_cbs.begin() + 2048);
                 g_pending_wet_cbs.insert(g_pending_wet_cbs.end(), tl_wet_valid.begin(), tl_wet_valid.end());
                 g_has_pending_wet_cbs.store(true, std::memory_order_release);
             }
