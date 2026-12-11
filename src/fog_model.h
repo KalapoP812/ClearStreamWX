@@ -190,29 +190,29 @@ public:
         const float night_u = static_cast<float>(std::clamp((0.02 - sin_el) / 0.14, 0.0, 1.0));
         const float night_frac = night_u * night_u * (3.0f - 2.0f * night_u);  // smoothstep: 0=day, 1=night
         float target_mie_blend = 1.0f;
+        bool stock_night_yield = false;
         if (night_frac > 0.001f)
         {
             if (in.night_fog_mode == 0u)
             {
-                // Mode 0 (Stock Blend): smoothly yield to MSFS stock Mie haze at night (preserving city light
-                // pollution without over-clearing), while keeping genuine thick fog (< 2.5 km) active.
-                const float thick_keep = std::clamp((2.5f - target_vis_km) / 1.3f, 0.0f, 1.0f);
-                const float night_blend = 0.85f * thick_keep;
-                target_mie_blend = 1.0f + (night_blend - 1.0f) * night_frac;
-                target_albedo = target_albedo + (0.992f - target_albedo) * night_frac;
+                // Mode 0 (Stock Blend): smoothly glide toward stock MSFS clear-night baseline
+                // (ext=0.015/km, sh=1.20km, g=0.76) during twilight, then yield 100% to stock
+                // MSFS Mie once fully dark (no racy in-place CB read-modify-write).
+                const float st_ext = 0.015f;
+                target_ext = target_ext + (st_ext - target_ext) * night_frac;
+                target_sh_km = target_sh_km + (1.20f - target_sh_km) * night_frac;
+                target_albedo = target_albedo + (0.92f - target_albedo) * night_frac;
+                if (night_frac >= 0.99f)
+                    stock_night_yield = true;
             }
             else if (in.night_fog_mode == 1u)
             {
-                // Mode 1 (Balanced): moderate night haze with mild horizon darkening
-                const float night_cap = (target_vis_km < 1.2f) ? 2.5f : (target_vis_km < 3.0f ? 0.25f : 0.08f);
-                const float night_scale = (target_vis_km < 1.2f) ? 0.70f : (target_vis_km < 3.0f ? 0.50f : 0.35f);
-                const float night_ext = std::min(target_ext * night_scale, night_cap);
+                // Mode 1 (Balanced): smooth, continuous night haze cap (no step jumps) that keeps
+                // moderate atmospheric haze without darkening the city horizon to black.
+                const float night_ext = 0.28f * target_ext / (target_ext + 0.45f);
                 target_ext = target_ext + (night_ext - target_ext) * night_frac;
-                if (target_vis_km >= 1.2f)
-                {
-                    const float night_sh = std::max(target_sh_km, 1.05f);
-                    target_sh_km = target_sh_km + (night_sh - target_sh_km) * night_frac;
-                }
+                const float night_sh = std::max(target_sh_km, 1.05f);
+                target_sh_km = target_sh_km + (night_sh - target_sh_km) * night_frac;
                 target_albedo = target_albedo + (0.995f - target_albedo) * night_frac;
             }
             // Mode 2 (Full Physical): keep unattenuated Koschmieder extinction & scale height at night
@@ -283,8 +283,8 @@ public:
 
         out.active = true;
         out.patch_atmo = in.enable_atmo;
-        out.patch_mie = in.enable_fog && in.valid;
-        out.mie_blend = std::clamp(mie_blend_, 0.0f, 1.0f);
+        out.patch_mie = in.enable_fog && in.valid && !stock_night_yield;
+        out.mie_blend = stock_night_yield ? 0.0f : 1.0f;
         out.vis_km = std::clamp(3.912f / (ext + 0.015f), 0.25f, 50.0f);
         out.ozone_du = ozone_du_;
         out.mie_exp_scale = -1.0f / std::max(0.18f, scale_h_km_);

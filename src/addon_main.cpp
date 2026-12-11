@@ -669,9 +669,9 @@ void sim_worker()
                         last_fog_log_ms = now_f_ms;
                         prev_logged_vis = fo.vis_km;
                         log_msg("intent [atmo/fog]: atmo=%d(O3=%.0fDU) fog=%d(vis=%.2fkm RH=%.0f%% sfc_cld=%.2f "
-                                "rain=%.2fmm/h) -> mie_ext=%.3f/km sh=%.2fkm g=%.2f",
+                                "rain=%.2fmm/h) nmode=%u blend=%.2f -> mie_ext=%.3f/km sh=%.2fkm g=%.2f",
                                 fo.patch_atmo ? 1 : 0, fo.ozone_du, fo.patch_mie ? 1 : 0, fo.vis_km, fin.rh_pct,
-                                fin.sfc_cloud, fin.rain_mmh, fo.mie_ext_rgb[1],
+                                fin.sfc_cloud, fin.rain_mmh, fin.night_fog_mode, fo.mie_blend, fo.mie_ext_rgb[1],
                                 -1.0f / std::min(-0.01f, fo.mie_exp_scale), fo.mie_phase_g);
                     }
                 }
@@ -2075,38 +2075,12 @@ void patch_fog_cbs_batch(reshade::api::device *dev, const std::vector<FrameWetCb
                 std::memcpy(cb + 0ULL, fog.ozone_rgb, 12);
                 std::memcpy(cb + 16ULL, fog.rayleigh_rgb, 12);
             }
-            if (fog.patch_mie && fog.mie_blend > 0.001f)
+            if (fog.patch_mie)
             {
-                if (fog.mie_blend >= 0.999f)
-                {
-                    std::memcpy(cb + 28ULL, &fog.mie_phase_g, 4);
-                    std::memcpy(cb + 32ULL, fog.mie_scat_rgb, 12);
-                    std::memcpy(cb + 48ULL, fog.mie_ext_rgb, 12);
-                    std::memcpy(cb + 76ULL, &fog.mie_exp_scale, 4);
-                }
-                else
-                {
-                    const float b = fog.mie_blend;
-                    float st_g = 0.76f, st_sh = -0.83333f;
-                    float st_scat[3] = {}, st_ext[3] = {};
-                    std::memcpy(&st_g, cb + 28ULL, 4);
-                    std::memcpy(st_scat, cb + 32ULL, 12);
-                    std::memcpy(st_ext, cb + 48ULL, 12);
-                    std::memcpy(&st_sh, cb + 76ULL, 4);
-
-                    const float bl_g = st_g + (fog.mie_phase_g - st_g) * b;
-                    const float bl_sh = st_sh + (fog.mie_exp_scale - st_sh) * b;
-                    float bl_scat[3], bl_ext[3];
-                    for (int c = 0; c < 3; ++c)
-                    {
-                        bl_scat[c] = st_scat[c] + (fog.mie_scat_rgb[c] - st_scat[c]) * b;
-                        bl_ext[c] = st_ext[c] + (fog.mie_ext_rgb[c] - st_ext[c]) * b;
-                    }
-                    std::memcpy(cb + 28ULL, &bl_g, 4);
-                    std::memcpy(cb + 32ULL, bl_scat, 12);
-                    std::memcpy(cb + 48ULL, bl_ext, 12);
-                    std::memcpy(cb + 76ULL, &bl_sh, 4);
-                }
+                std::memcpy(cb + 28ULL, &fog.mie_phase_g, 4);
+                std::memcpy(cb + 32ULL, fog.mie_scat_rgb, 12);
+                std::memcpy(cb + 48ULL, fog.mie_ext_rgb, 12);
+                std::memcpy(cb + 76ULL, &fog.mie_exp_scale, 4);
             }
 
             if (!g_fog_logged_patch.exchange(true, std::memory_order_relaxed))
@@ -2196,10 +2170,74 @@ void patch_twilight_light_cbs_batch(reshade::api::device *dev, const std::vector
                   scol[0] >= 0.0f && scol[1] >= 0.0f && scol[2] >= 0.0f && scol[0] < 1e6f))
                 continue;
 
-            scol[0] *= sun_mul;
-            scol[1] *= sun_mul;
-            scol[2] *= sun_mul;
-            std::memcpy(cb + 16ULL, scol, 12);
+            // Idempotent LightCB scaling: cache (buf, offset) -> (stock orig, last written) so
+            // multi-pass / multi-command-list execution in the same frame NEVER double-multiplies
+            // scol *= sun_mul (which caused sunrise/sunset sky brightness flicker).
+            struct LightCbCacheEntry
+            {
+                uint64_t buf = 0;
+                uint64_t offset = 0;
+                float orig[3] = {};
+                float written[3] = {};
+            };
+            static std::mutex s_light_cache_mutex;
+            static std::array<LightCbCacheEntry, 32> s_light_cache{};
+            static size_t s_light_cache_next = 0;
+
+            float desired[3] = {};
+            bool need_write = true;
+            {
+                const std::lock_guard lck(s_light_cache_mutex);
+                LightCbCacheEntry *slot = nullptr;
+                for (auto &e : s_light_cache)
+                {
+                    if (e.buf == buf && e.offset == cbs[j].offset)
+                    {
+                        slot = &e;
+                        break;
+                    }
+                }
+                auto approx_eq = [](const float a[3], const float b[3]) {
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        const float tol = std::max(1e-5f, std::abs(b[c]) * 1e-3f);
+                        if (std::abs(a[c] - b[c]) > tol)
+                            return false;
+                    }
+                    return true;
+                };
+                if (slot && approx_eq(scol, slot->written))
+                {
+                    // Already patched by us: recompute from original stock value (never compound!)
+                    for (int c = 0; c < 3; ++c)
+                        desired[c] = slot->orig[c] * sun_mul;
+                    if (approx_eq(scol, desired))
+                    {
+                        need_write = false;
+                    }
+                    else
+                    {
+                        for (int c = 0; c < 3; ++c)
+                            slot->written[c] = desired[c];
+                    }
+                }
+                else
+                {
+                    // Fresh stock value written by MSFS for this frame
+                    if (!slot)
+                        slot = &s_light_cache[s_light_cache_next++ & 31u];
+                    slot->buf = buf;
+                    slot->offset = cbs[j].offset;
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        slot->orig[c] = scol[c];
+                        desired[c] = scol[c] * sun_mul;
+                        slot->written[c] = desired[c];
+                    }
+                }
+            }
+            if (need_write)
+                std::memcpy(cb + 16ULL, desired, 12);
             if (!g_light_logged_patch.exchange(true, std::memory_order_relaxed))
             {
                 log_msg("twilight sky brightness patch active (LightCB[1].xyz *= %.2f)", sun_mul);
@@ -4700,6 +4738,8 @@ void handle_atmo_table(reshade::api::command_list *cmd, const BoundSlot &cb_tbl)
 
     // Dual-patch: patch immediately AND queue for execute_command_list right before GPU submission
     patch_fog_cbs_batch(cmd->get_device(), tl_cands, fo);
+    if (fo.patch_atmo && fo.twilight_sun_mul < 0.995f)
+        patch_twilight_light_cbs_batch(cmd->get_device(), tl_cands, fo.twilight_sun_mul);
     {
         const std::lock_guard wlock(g_wet_exec_mutex);
         for (const auto &c : tl_cands)

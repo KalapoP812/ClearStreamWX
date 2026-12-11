@@ -16,8 +16,10 @@ Standalone **dynamic live weather cloud, precipitation, volumetric fog/mist/haze
 > Sometimes the simulator's weather engine may not immediately reflect the real world weather conditions. This is **not a bug in ClearStream WX**; both NOAA GFS and DWD ICON are **forecast models** that may differ from the current observed weather. ClearStream WX will always display the latest forecast data available from the selected provider.
 
 > [!NOTE]
-> **Known Limitation — Volumetric Fog, Mist & Haze with Night-Time City Light Pollution**
-> MSFS 2024's aerial-perspective atmosphere buffer (`CBufferSkyAtmosphereConstant_Z`) only computes in-scattering from the **sun and moon** — it has no city light-pollution scattering term. At night over lit cities, higher Mie haze/fog extinction attenuates the horizon glow (making the lower horizon darker), while lowering extinction preserves the city glow at the cost of higher night-time visibility. Use the **Night Fog / Haze Behavior** setting (`Stock Blend`, `Balanced`, or `Full Physical`) to choose the trade-off you prefer.
+> **Known Limitation — Volumetric Fog, Mist & Haze at Night (City Light Pollution & Light Sprites)**
+> - **City Light Pollution:** MSFS 2024's aerial-perspective atmosphere buffer (`CBufferSkyAtmosphereConstant_Z`) only computes in-scattering from the **sun and moon** — it has no city light-pollution scattering term. At night over lit cities, higher Mie haze/fog extinction attenuates the horizon glow (making the lower horizon darker), while lowering extinction preserves the city glow at the cost of higher night-time visibility.
+> - **Night Light Bulb Sprites:** MSFS 2024 draws street, city, and airport light sprites (`ph_billboard_lights` / `ph_macro_lights`) in a post-cloud forward pass that only samples the **volumetric cloud frustum** and never reads `CBufferSkyAtmosphereConstant_Z` or the aerial-perspective LUT. Because ClearStream WX is 100% shader-clean (never patches MSFS shaders), heavy night fog from `CBufferSkyAtmosphereConstant_Z` alone cannot obscure those light bulb sprites.
+> - Use the **Night Fog / Haze Behavior** setting (`Stock Blend`, `Balanced`, or `Full Physical`) to choose the trade-off you prefer.
 ---
 
 ## Key Features
