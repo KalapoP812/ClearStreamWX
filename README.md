@@ -1,4 +1,4 @@
-# ClearStream WX (`v0.4.1` Beta)
+# ClearStream WX (`v0.4.2` Beta)
 
 Standalone **dynamic live weather cloud, precipitation, volumetric fog/mist/haze, atmosphere scattering, snow cover, and ground wetness injector** + **interactive weather map companion app** for **Microsoft Flight Simulator 2024**, powered by **NOAA GFS** and **DWD ICON**.
 

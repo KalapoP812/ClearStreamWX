@@ -35,7 +35,7 @@
       persistent_wetness: true,
       inject_fog: true,
       inject_atmosphere: true,
-      night_fog_mode: 0,
+      night_fog_mode: 1,
       twilight_darken: 0.5,
       historical: false,
       scatter: 1.0,
@@ -44,6 +44,10 @@
       cloud_structure: 1.0,
       vert_bleed: 0.0,
       map_smooth: 0.0,
+      map_layer_precip: true,
+      map_layer_clouds: true,
+      map_layer_snow: true,
+      map_cloud_band: 0,
       simbrief_user: ""
     },
 
@@ -1007,6 +1011,8 @@
     }
   }
 
+  const kCloudBands = ["total", "low", "med", "high"];
+
   function applySettingsToControls() {
     const s = state.settings;
     document.getElementById("chkDynamic").checked = Boolean(s.dynamic_clouds);
@@ -1017,9 +1023,29 @@
     document.getElementById("chkWetness").checked = Boolean(s.persistent_wetness);
     document.getElementById("chkFog").checked = Boolean(s.inject_fog ?? true);
     document.getElementById("chkAtmo").checked = Boolean(s.inject_atmosphere ?? true);
-    document.getElementById("selNightFog").value = String(s.night_fog_mode ?? 0);
+    document.getElementById("selNightFog").value = String(s.night_fog_mode ?? 1);
     document.getElementById("chkHistorical").checked = Boolean(s.historical);
-    document.getElementById("inpSimbriefUser").value = s.simbrief_user || "";
+    const inpSb = document.getElementById("inpSimbriefUser");
+    if (document.activeElement !== inpSb) {
+      inpSb.value = s.simbrief_user || "";
+    }
+
+    // Map layer & cloud altitude filter controls
+    state.layers.precip = Boolean(s.map_layer_precip ?? true);
+    state.layers.clouds = Boolean(s.map_layer_clouds ?? true);
+    state.layers.snow = Boolean(s.map_layer_snow ?? true);
+    document.getElementById("chkLayerPrecip").checked = state.layers.precip;
+    document.getElementById("chkLayerClouds").checked = state.layers.clouds;
+    document.getElementById("chkLayerSnow").checked = state.layers.snow;
+
+    const bandIdx = Math.max(0, Math.min(3, Math.round(Number(s.map_cloud_band ?? 0))));
+    state.cloudBand = kCloudBands[bandIdx] || "total";
+    document.querySelectorAll(".band-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.band === state.cloudBand);
+    });
+    const cap = state.cloudBand.charAt(0).toUpperCase() + state.cloudBand.slice(1);
+    document.getElementById("legendCloudLabel").textContent = `Clouds (${cap})`;
+    document.getElementById("verticalMeta").textContent = `Unsmoothed NWP Columns · Cloud Filter: ${cap}`;
 
     const setSlider = (id, valId, v) => {
       const pct = Math.round(v * 100);
@@ -1033,7 +1059,9 @@
     setSlider("sldBleed", "valBleed", s.vert_bleed);
     setSlider("sldMapSmooth", "valMapSmooth", s.map_smooth ?? 0.0);
     setSlider("sldTwilightDark", "valTwilightDark", s.twilight_darken ?? 0.5);
+    syncLayerVisibility();
     renderWeatherLayers();
+    renderVerticalProfile();
   }
 
   function pushSettingsPatch(patch) {
@@ -1057,15 +1085,18 @@
     state.layers.precip = e.target.checked;
     syncLayerVisibility();
     renderVerticalProfile();
+    pushSettingsPatch({ map_layer_precip: e.target.checked });
   });
   document.getElementById("chkLayerClouds").addEventListener("change", (e) => {
     state.layers.clouds = e.target.checked;
     syncLayerVisibility();
     renderVerticalProfile();
+    pushSettingsPatch({ map_layer_clouds: e.target.checked });
   });
   document.getElementById("chkLayerSnow").addEventListener("change", (e) => {
     state.layers.snow = e.target.checked;
     syncLayerVisibility();
+    pushSettingsPatch({ map_layer_snow: e.target.checked });
   });
 
   document.querySelectorAll(".band-btn").forEach((btn) => {
@@ -1073,11 +1104,13 @@
       document.querySelectorAll(".band-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       state.cloudBand = btn.dataset.band;
+      const bandIdx = Math.max(0, kCloudBands.indexOf(state.cloudBand));
       const cap = state.cloudBand.charAt(0).toUpperCase() + state.cloudBand.slice(1);
       document.getElementById("legendCloudLabel").textContent = `Clouds (${cap})`;
       document.getElementById("verticalMeta").textContent = `Unsmoothed NWP Columns · Cloud Filter: ${cap}`;
       renderWeatherLayers();
       renderVerticalProfile();
+      pushSettingsPatch({ map_cloud_band: bandIdx });
     });
   });
 
@@ -1150,8 +1183,31 @@
     }, 150);
   });
 
+  let simbriefSaveTimer = null;
+  document.getElementById("inpSimbriefUser").addEventListener("input", (e) => {
+    const user = e.target.value.trim();
+    state.settings.simbrief_user = user;
+    clearTimeout(simbriefSaveTimer);
+    simbriefSaveTimer = setTimeout(() => {
+      pushSettingsPatch({ simbrief_user: user });
+    }, 300);
+  });
+  document.getElementById("inpSimbriefUser").addEventListener("change", (e) => {
+    clearTimeout(simbriefSaveTimer);
+    const user = e.target.value.trim();
+    pushSettingsPatch({ simbrief_user: user });
+  });
+  document.getElementById("inpSimbriefUser").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      triggerSimbriefFetch();
+    }
+  });
+
   function triggerSimbriefFetch() {
+    clearTimeout(simbriefSaveTimer);
     const user = document.getElementById("inpSimbriefUser").value.trim();
+    state.settings.simbrief_user = user;
     document.getElementById("sbSettingsStatus").textContent = "Fetching latest SimBrief OFP...";
     document.getElementById("sbMiniMeta").textContent = "Fetching OFP...";
     postToHost({ cmd: "fetch_simbrief", user });

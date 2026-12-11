@@ -602,7 +602,7 @@ void sim_worker()
             static float prev_logged_vis = -1.0f;
             static bool prev_fog_active = false;
             static cswx::Provider prev_fog_prov = cswx::Provider::DwdIcon;
-            static uint32_t prev_night_fog_mode = 0;
+            static uint32_t prev_night_fog_mode = 1;
             static float prev_twilight_darken = -1.0f;
             if (session_on && s.dynamic_clouds && (s.inject_fog || s.inject_atmosphere) && std::isfinite(use_lat) &&
                 std::isfinite(use_lon))
@@ -5328,9 +5328,9 @@ bool on_dispatch(reshade::api::command_list *cmd, uint32_t gx, uint32_t gy, uint
 }
 } // namespace
 
-extern "C" __declspec(dllexport) const char *NAME = "ClearStream WX v0.4.1";
+extern "C" __declspec(dllexport) const char *NAME = "ClearStream WX v0.4.2";
 extern "C" __declspec(dllexport) const char *DESCRIPTION =
-    "Standalone NOAA GFS and DWD ICON Live Weather injector for MSFS 2024 (v0.4.1 beta)";
+    "Standalone NOAA GFS and DWD ICON Live Weather injector for MSFS 2024 (v0.4.2 beta)";
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
 {
@@ -5351,7 +5351,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
             g_last_seq = 1;
             g_dyn_enabled.store(g_settings.dynamic_clouds, std::memory_order_relaxed);
         }
-        log_msg("ClearStream WX v0.4.1 loaded");
+        log_msg("ClearStream WX v0.4.2 loaded");
 
         auto provider_log = [](const std::string &m) {
             log_msg("%s", m.c_str());

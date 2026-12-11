@@ -106,6 +106,14 @@ inline WeatherSettings load_settings_ini()
                 s.vert_bleed = std::clamp(f, 0.0f, 1.0f);
             else if (key == "map_smooth")
                 s.map_smooth = std::clamp(f, 0.0f, 1.0f);
+            else if (key == "map_layer_precip")
+                s.map_layer_precip = f > 0.0f;
+            else if (key == "map_layer_clouds")
+                s.map_layer_clouds = f > 0.0f;
+            else if (key == "map_layer_snow")
+                s.map_layer_snow = f > 0.0f;
+            else if (key == "map_cloud_band")
+                s.map_cloud_band = static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(f)), 0, 3));
         }
         catch (...)
         {
@@ -136,6 +144,10 @@ inline bool save_settings_ini(const WeatherSettings &s)
     out << "cloud_structure = " << s.cloud_structure << "\n";
     out << "vert_bleed = " << s.vert_bleed << "\n";
     out << "map_smooth = " << s.map_smooth << "\n";
+    out << "map_layer_precip = " << (s.map_layer_precip ? 1 : 0) << "\n";
+    out << "map_layer_clouds = " << (s.map_layer_clouds ? 1 : 0) << "\n";
+    out << "map_layer_snow = " << (s.map_layer_snow ? 1 : 0) << "\n";
+    out << "map_cloud_band = " << std::min(s.map_cloud_band, 3u) << "\n";
     out << "simbrief_user = " << s.simbrief_user << "\n";
     return out.good();
 }
@@ -213,6 +225,10 @@ public:
         view_->cloud_structure = s.cloud_structure;
         view_->vert_bleed = s.vert_bleed;
         view_->map_smooth = s.map_smooth;
+        view_->map_layer_precip = s.map_layer_precip ? 1u : 0u;
+        view_->map_layer_clouds = s.map_layer_clouds ? 1u : 0u;
+        view_->map_layer_snow = s.map_layer_snow ? 1u : 0u;
+        view_->map_cloud_band = std::min(s.map_cloud_band, 3u);
         std::memset(view_->simbrief_user, 0, sizeof(view_->simbrief_user));
         std::snprintf(view_->simbrief_user, sizeof(view_->simbrief_user), "%s", s.simbrief_user.c_str());
         view_->settings_seq = seq_override ? seq_override : (view_->settings_seq + 1);
@@ -239,6 +255,10 @@ public:
         s.cloud_structure = std::clamp(view_->cloud_structure, 0.0f, 1.0f);
         s.vert_bleed = std::clamp(view_->vert_bleed, 0.0f, 1.0f);
         s.map_smooth = std::clamp(view_->map_smooth, 0.0f, 1.0f);
+        s.map_layer_precip = view_->map_layer_precip != 0;
+        s.map_layer_clouds = view_->map_layer_clouds != 0;
+        s.map_layer_snow = view_->map_layer_snow != 0;
+        s.map_cloud_band = std::min(view_->map_cloud_band, 3u);
         char sb[64] = {};
         std::memcpy(sb, view_->simbrief_user, 63);
         s.simbrief_user = sb;

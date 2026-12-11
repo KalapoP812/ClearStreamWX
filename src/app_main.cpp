@@ -37,7 +37,7 @@ constexpr UINT kTimerId = 1;
 constexpr UINT kMsgSimBriefDone = WM_APP + 101;
 constexpr UINT kMsgMapWxUpdated = WM_APP + 102;
 constexpr UINT kMsgUpdateDone = WM_APP + 103;
-constexpr char kAppVersion[] = "0.4.1";
+constexpr char kAppVersion[] = "0.4.2";
 constexpr WORD kAppIconId = 101;
 constexpr wchar_t kWndClass[] = L"ClearStreamWXWebViewClass";
 
@@ -314,7 +314,7 @@ bool winhttp_get_utf8(const std::wstring &host, const std::wstring &path, std::s
 {
     out_body.clear();
     out_err.clear();
-    HINTERNET hSess = WinHttpOpen(L"ClearStreamWX/0.4.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+    HINTERNET hSess = WinHttpOpen(L"ClearStreamWX/0.4.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
                                   WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSess)
     {
@@ -576,13 +576,14 @@ std::string build_telemetry_json(const cswx::SharedState *st, bool include_setti
     std::string out = hdr;
     if (include_settings)
     {
-        char sbuf[1024];
+        char sbuf[1536];
         std::snprintf(
             sbuf, sizeof(sbuf),
             ",\"settings\":{\"dynamic_clouds\":%s,\"provider\":%u,\"icon_eu\":%s,\"inject_snow\":%s,"
             "\"persistent_wetness\":%s,\"inject_fog\":%s,\"inject_atmosphere\":%s,"
             "\"night_fog_mode\":%u,\"twilight_darken\":%.3f,\"historical\":%s,\"scatter\":%.3f,\"cell_blend\":%.3f,"
             "\"grid_smooth\":%.3f,\"cloud_structure\":%.3f,\"vert_bleed\":%.3f,\"map_smooth\":%.3f,"
+            "\"map_layer_precip\":%s,\"map_layer_clouds\":%s,\"map_layer_snow\":%s,\"map_cloud_band\":%u,"
             "\"simbrief_user\":\"%s\"}",
             g_settings.dynamic_clouds ? "true" : "false", static_cast<unsigned>(g_settings.provider),
             g_settings.icon_eu ? "true" : "false", g_settings.inject_snow ? "true" : "false",
@@ -591,7 +592,10 @@ std::string build_telemetry_json(const cswx::SharedState *st, bool include_setti
             static_cast<unsigned>(g_settings.night_fog_mode), g_settings.twilight_darken,
             g_settings.historical ? "true" : "false",
             g_settings.scatter, g_settings.cell_blend, g_settings.grid_smooth, g_settings.cloud_structure,
-            g_settings.vert_bleed, g_settings.map_smooth, json_escape(g_settings.simbrief_user).c_str());
+            g_settings.vert_bleed, g_settings.map_smooth,
+            g_settings.map_layer_precip ? "true" : "false", g_settings.map_layer_clouds ? "true" : "false",
+            g_settings.map_layer_snow ? "true" : "false", static_cast<unsigned>(std::min(g_settings.map_cloud_band, 3u)),
+            json_escape(g_settings.simbrief_user).c_str());
         out += sbuf;
     }
     out += "}";
@@ -730,6 +734,14 @@ void handle_ui_message(const std::string &msg)
             g_settings.vert_bleed = std::clamp(static_cast<float>(dval), 0.0f, 1.0f);
         if (json_get_double(msg, "map_smooth", dval))
             g_settings.map_smooth = std::clamp(static_cast<float>(dval), 0.0f, 1.0f);
+        if (json_get_bool(msg, "map_layer_precip", bval))
+            g_settings.map_layer_precip = bval;
+        if (json_get_bool(msg, "map_layer_clouds", bval))
+            g_settings.map_layer_clouds = bval;
+        if (json_get_bool(msg, "map_layer_snow", bval))
+            g_settings.map_layer_snow = bval;
+        if (json_get_double(msg, "map_cloud_band", dval))
+            g_settings.map_cloud_band = static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(dval)), 0, 3));
         if (json_get_string(msg, "simbrief_user", sval))
             g_settings.simbrief_user = sval.substr(0, 63);
 
@@ -794,7 +806,14 @@ void handle_ui_message(const std::string &msg)
             cswx::save_settings_ini(g_settings);
             g_ipc.write_settings(g_settings);
             if (auto *st = g_ipc.ptr())
+            {
                 g_last_seq = st->settings_seq;
+                post_json_to_ui(build_telemetry_json(st, true));
+            }
+            else
+            {
+                post_json_to_ui(build_telemetry_json(nullptr, true));
+            }
         }
         start_simbrief_fetch(g_settings.simbrief_user);
     }
@@ -1096,7 +1115,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow)
     wc.lpszClassName = kWndClass;
     RegisterClassExW(&wc);
 
-    g_hwnd = CreateWindowExW(0, kWndClass, L"ClearStream WX v0.4.1",
+    g_hwnd = CreateWindowExW(0, kWndClass, L"ClearStream WX v0.4.2",
                              WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                              CW_USEDEFAULT, CW_USEDEFAULT, 1320, 820, nullptr, nullptr, hInst, nullptr);
     if (hIconBig)

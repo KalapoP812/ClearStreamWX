@@ -26,7 +26,7 @@ struct FogInput
     float sfc_cloud = 0.0f;      // Lowest-layer cloud cover (0..1, 0..~400m AGL) for radiation/advection fog
     bool enable_fog = true;      // Patch Mie volumetric fog/mist/haze
     bool enable_atmo = true;     // Patch Rayleigh, Ozone, and Angstrom spectral haze
-    uint32_t night_fog_mode = 0; // 0 = Stock Blend, 1 = Balanced, 2 = Full Physical
+    uint32_t night_fog_mode = 1; // 0 = Stock Blend, 1 = Balanced (default), 2 = Full Physical
     float twilight_darken = 0.5f;// 0..1 twilight sky darkening strength (after sunset / before sunrise)
     bool force_snap = false;     // Snap immediately on provider switch / session start
 };
