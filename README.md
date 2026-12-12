@@ -1,4 +1,4 @@
-# ClearStream WX (`v0.4.2` Beta)
+# ClearStream WX (`v0.5.0` Beta)
 
 Standalone **dynamic live weather cloud, precipitation, volumetric fog/mist/haze, atmosphere scattering, snow cover, and ground wetness injector** + **interactive weather map companion app** for **Microsoft Flight Simulator 2024**, powered by **NOAA GFS** and **DWD ICON**.
 
@@ -7,7 +7,7 @@ Standalone **dynamic live weather cloud, precipitation, volumetric fog/mist/haze
 > ClearStream WX does **not** apply a static global weather preset. It downloads real-world Numerical Weather Prediction (NWP) 3D model grids and continuously generates spatially varying `256×256×32` cloud volume maps and `256×256` surface precipitation maps locked to real-world coordinates around your aircraft as you fly.
 
 > [!WARNING]
-> **Beta Software (`v0.4`)**
+> **Beta Software (`v0.5`)**
 > ClearStream WX is in early **beta** and may still contain bugs or rough edges:
 > - **DWD ICON** downloads large icosahedral coordinate/height tables and multi-level GRIB2 grids on startup or region switches, so **ICON takes noticeably longer to initialize** than NOAA GFS (especially on first load or when switching into ICON-EU).
 > - Some edge cases during rapid movements, weather transitions, or simulator updates may still occur. Check `%LOCALAPPDATA%\ClearStreamWX\clearstream.log` if anything looks off.
@@ -29,7 +29,10 @@ Standalone **dynamic live weather cloud, precipitation, volumetric fog/mist/haze
 - **Interactive Global Weather Map:** Built-in MapLibre GL + OpenFreeMap companion UI displaying global **Precipitation**, **Clouds** (`Total / Low / Med / High` band filter), and **Snow Cover**, with zoom-adaptive resolution and an adjustable **Map Smoothing** slider (`0%` raw NWP cells to `100%` smoothed).
 - **Vertical Weather Profile & SimBrief OFP:** Automatically refreshes your latest SimBrief flight plan (`OFP`) on launch (plus a manual **Refresh** button), plots the route and waypoints on the map, and renders a full-route (or heading-ahead) 3D vertical cross-section up to `48,000 ft` for both **NOAA GFS** (20 pressure levels) and **DWD ICON** (18 model levels).
 - **Volumetric Fog, Mist & Haze:** Drives MSFS 2024's SkyAtmosphere / aerial-perspective pipeline (`CBufferSkyAtmosphereConstant_Z`) from both **NOAA GFS** (`VIS`, `RH`, `TMP`, `PRATE`, low cloud) and **DWD ICON** (`RELHUM_2M`, `T_2M`, `TOT_PREC`, surface cloud) with smooth log-space spatial/temporal transitions, distant-mountain blending (`ps_deferredRendering`), and a configurable **Night Fog / Haze Behavior** mode (`Stock Blend`, `Balanced`, or `Full Physical`).
-- **Atmosphere & Sky Scattering (Rayleigh / Ozone) & Twilight Sky Darkening:** Replaces stock MSFS sky coefficients with 95-wavelength fitted Bodhaine Rayleigh scattering, latitude/season-scaled Serdyuchenko ozone absorption, Angstrom spectral aerosol haze, and an adjustable **Twilight Sky Darkening** slider (`0%–100%`) that neutrally lowers MSFS 2024's overly bright post-sunset / pre-sunrise sky without shifting its color temperature.
+- **Atmosphere & Visibility Tuning:** Replaces stock MSFS sky coefficients with 95-wavelength fitted Bodhaine Rayleigh scattering (with live temperature air-density scaling), latitude/season-scaled Serdyuchenko ozone absorption, Angstrom spectral aerosol haze, and full user tuning:
+  - **Aerosol Air Mass Profile:** `Auto (Climate & Weather)` (automatically adapts between Clean Maritime, Continental, and Arid/Dust with rain washout), or manual lock.
+  - **Sky Clarity (Rayleigh)**, **Ozone / Sunset Richness**, **Haze Density Scale** (`0.25×`–`2.0×`), **Sun Glare / Halo (Mie $g$)**, **Twilight Sky Darkening**, and **Night Moonlight Brightness** (with overcast dimming).
+- **Atmosphere & Cloud Presets (Export / Import):** Includes 5 curated built-in presets (*Default*, *Crisp Alpine*, *Hazy Summer*, *Arid Desert*, *Dark Realistic Nights*), custom preset saving/deleting (`presets.json`), and native Windows **Export / Import `.json`** sharing.
 - **Live & Historical Time:** Supports real-time forecasts as well as **24h Historical Weather** synced to the simulator's UTC clock (`ZULU TIME`).
 - **ICON Snow Cover Injection (Experimental):** Replaces MSFS 2024's snow cover with DWD ICON `H_SNOW` data (`ch_snowIceBlend`).
 - **Persistent Ground Wetness & Drying:** Models paved-surface moisture accumulation and realistic weather-driven evaporation using past 6-hour `TOT_PREC` and live temperature, humidity, wind, cloud cover, and solar elevation (`cb1[26].w`), with smooth bidirectional distance-driven transitions when flying between wet and dry regions and automatic yield to stock wetness whenever stock is wetter.
@@ -96,7 +99,7 @@ cmake -S . -B build -G Ninja -DMSFS2024_SDK="C:\MSFS 2024 SDK"
 cmake --build build
 ```
 
-Outputs are written to `build\ClearStreamWX.addon64`, `build\ClearStreamWX.exe`, and `build\ui\`.
+Outputs are written to `build\bin\ClearStreamWX.addon64`, `build\bin\ClearStreamWX.exe`, and `build\bin\ui\`.
 
 ---
 

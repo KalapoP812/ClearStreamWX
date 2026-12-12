@@ -9,3 +9,9 @@ x64/
 *.pdb
 *.ilk
 *.obj
+*.exp
+*.lib
+*.cso
+__pycache__/
+*.pyc
+*.pyo
