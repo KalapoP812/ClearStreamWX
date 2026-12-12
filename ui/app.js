@@ -36,7 +36,13 @@
       inject_fog: true,
       inject_atmosphere: true,
       night_fog_mode: 1,
+      aerosol_mode: 0,
       twilight_darken: 0.5,
+      sky_clarity: 0.5,
+      ozone_strength: 0.5,
+      haze_density: 0.5,
+      sun_glare: 0.5,
+      moon_brightness: 0.5,
       historical: false,
       scatter: 1.0,
       cell_blend: 0.75,
@@ -1024,6 +1030,7 @@
     document.getElementById("chkFog").checked = Boolean(s.inject_fog ?? true);
     document.getElementById("chkAtmo").checked = Boolean(s.inject_atmosphere ?? true);
     document.getElementById("selNightFog").value = String(s.night_fog_mode ?? 1);
+    document.getElementById("selAerosolMode").value = String(s.aerosol_mode ?? 0);
     document.getElementById("chkHistorical").checked = Boolean(s.historical);
     const inpSb = document.getElementById("inpSimbriefUser");
     if (document.activeElement !== inpSb) {
@@ -1058,7 +1065,12 @@
     setSlider("sldStruct", "valStruct", s.cloud_structure);
     setSlider("sldBleed", "valBleed", s.vert_bleed);
     setSlider("sldMapSmooth", "valMapSmooth", s.map_smooth ?? 0.0);
+    setSlider("sldSkyClarity", "valSkyClarity", s.sky_clarity ?? 0.5);
+    setSlider("sldOzone", "valOzone", s.ozone_strength ?? 0.5);
+    setSlider("sldHazeDensity", "valHazeDensity", s.haze_density ?? 0.5);
+    setSlider("sldSunGlare", "valSunGlare", s.sun_glare ?? 0.5);
     setSlider("sldTwilightDark", "valTwilightDark", s.twilight_darken ?? 0.5);
+    setSlider("sldMoonBright", "valMoonBright", s.moon_brightness ?? 0.5);
     syncLayerVisibility();
     renderWeatherLayers();
     renderVerticalProfile();
@@ -1152,6 +1164,9 @@
   document.getElementById("selNightFog").addEventListener("change", (e) => {
     pushSettingsPatch({ night_fog_mode: Number(e.target.value) });
   });
+  document.getElementById("selAerosolMode").addEventListener("change", (e) => {
+    pushSettingsPatch({ aerosol_mode: Number(e.target.value) });
+  });
   document.getElementById("chkHistorical").addEventListener("change", (e) => {
     pushSettingsPatch({ historical: e.target.checked });
   });
@@ -1162,7 +1177,12 @@
     ["sldSmooth", "valSmooth", "grid_smooth"],
     ["sldStruct", "valStruct", "cloud_structure"],
     ["sldBleed", "valBleed", "vert_bleed"],
-    ["sldTwilightDark", "valTwilightDark", "twilight_darken"]
+    ["sldSkyClarity", "valSkyClarity", "sky_clarity"],
+    ["sldOzone", "valOzone", "ozone_strength"],
+    ["sldHazeDensity", "valHazeDensity", "haze_density"],
+    ["sldSunGlare", "valSunGlare", "sun_glare"],
+    ["sldTwilightDark", "valTwilightDark", "twilight_darken"],
+    ["sldMoonBright", "valMoonBright", "moon_brightness"]
   ]) {
     document.getElementById(id).addEventListener("input", (e) => {
       const pct = Number(e.target.value);
@@ -1229,9 +1249,205 @@
     renderSimbriefOnMap();
     renderVerticalProfile();
   });
-  document.getElementById("btnOpenLogs").addEventListener("click", () => {
+    document.getElementById("btnOpenLogs").addEventListener("click", () => {
     postToHost({ cmd: "open_logs" });
   });
+
+  // ---- Presets (Built-in + Custom + Export / Import JSON) ----
+  const kPresetKeys = [
+    "inject_fog", "inject_atmosphere", "night_fog_mode", "aerosol_mode",
+    "sky_clarity", "ozone_strength", "haze_density", "sun_glare",
+    "twilight_darken", "moon_brightness",
+    "scatter", "cell_blend", "grid_smooth", "cloud_structure", "vert_bleed"
+  ];
+  const kBuiltinPresets = [
+    {
+      id: "builtin:default",
+      name: "Default (Balanced Realistic)",
+      builtin: true,
+      values: {
+        inject_fog: true, inject_atmosphere: true, night_fog_mode: 1, aerosol_mode: 0,
+        sky_clarity: 0.50, ozone_strength: 0.50, haze_density: 0.50, sun_glare: 0.50,
+        twilight_darken: 0.50, moon_brightness: 0.50,
+        scatter: 1.0, cell_blend: 0.75, grid_smooth: 0.30, cloud_structure: 1.0, vert_bleed: 0.0
+      }
+    },
+    {
+      id: "builtin:alpine",
+      name: "Crisp Alpine / High Visibility",
+      builtin: true,
+      values: {
+        inject_fog: true, inject_atmosphere: true, night_fog_mode: 1, aerosol_mode: 1,
+        sky_clarity: 0.35, ozone_strength: 0.60, haze_density: 0.25, sun_glare: 0.40,
+        twilight_darken: 0.55, moon_brightness: 0.50,
+        scatter: 1.0, cell_blend: 0.75, grid_smooth: 0.30, cloud_structure: 1.0, vert_bleed: 0.0
+      }
+    },
+    {
+      id: "builtin:summer",
+      name: "Hazy Summer / Mediterranean",
+      builtin: true,
+      values: {
+        inject_fog: true, inject_atmosphere: true, night_fog_mode: 1, aerosol_mode: 2,
+        sky_clarity: 0.55, ozone_strength: 0.65, haze_density: 0.68, sun_glare: 0.65,
+        twilight_darken: 0.45, moon_brightness: 0.55,
+        scatter: 1.0, cell_blend: 0.75, grid_smooth: 0.30, cloud_structure: 1.0, vert_bleed: 0.0
+      }
+    },
+    {
+      id: "builtin:arid",
+      name: "Arid Desert / Warm Dust",
+      builtin: true,
+      values: {
+        inject_fog: true, inject_atmosphere: true, night_fog_mode: 1, aerosol_mode: 3,
+        sky_clarity: 0.45, ozone_strength: 0.75, haze_density: 0.62, sun_glare: 0.70,
+        twilight_darken: 0.50, moon_brightness: 0.50,
+        scatter: 1.0, cell_blend: 0.75, grid_smooth: 0.30, cloud_structure: 1.0, vert_bleed: 0.0
+      }
+    },
+    {
+      id: "builtin:darknight",
+      name: "Dark Realistic Nights",
+      builtin: true,
+      values: {
+        inject_fog: true, inject_atmosphere: true, night_fog_mode: 1, aerosol_mode: 0,
+        sky_clarity: 0.50, ozone_strength: 0.65, haze_density: 0.45, sun_glare: 0.50,
+        twilight_darken: 0.85, moon_brightness: 0.25,
+        scatter: 1.0, cell_blend: 0.75, grid_smooth: 0.30, cloud_structure: 1.0, vert_bleed: 0.0
+      }
+    }
+  ];
+  let customPresets = [];
+
+  function extractCurrentPresetValues() {
+    const out = {};
+    for (const k of kPresetKeys) out[k] = state.settings[k];
+    return out;
+  }
+
+  function sanitizePresetValues(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const out = {};
+    let count = 0;
+    for (const k of kPresetKeys) {
+      if (raw[k] !== undefined) {
+        out[k] = raw[k];
+        count++;
+      }
+    }
+    return count > 0 ? out : null;
+  }
+
+  function allPresets() {
+    return [...kBuiltinPresets, ...customPresets];
+  }
+
+  function renderPresetSelect(selectId) {
+    const sel = document.getElementById("selPreset");
+    const prev = selectId || sel.value || kBuiltinPresets[0].id;
+    sel.innerHTML = "";
+    const gBuilt = document.createElement("optgroup");
+    gBuilt.label = "Built-in Presets";
+    for (const p of kBuiltinPresets) {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = p.name;
+      gBuilt.appendChild(opt);
+    }
+    sel.appendChild(gBuilt);
+    if (customPresets.length > 0) {
+      const gCust = document.createElement("optgroup");
+      gCust.label = "Custom Presets";
+      for (const p of customPresets) {
+        const opt = document.createElement("option");
+        opt.value = p.id;
+        opt.textContent = p.name;
+        gCust.appendChild(opt);
+      }
+      sel.appendChild(gCust);
+    }
+    sel.value = allPresets().some((p) => p.id === prev) ? prev : kBuiltinPresets[0].id;
+    const cur = allPresets().find((p) => p.id === sel.value);
+    document.getElementById("btnDeletePreset").disabled = !cur || Boolean(cur.builtin);
+  }
+
+  function persistCustomPresets() {
+    postToHost({ cmd: "save_presets", json: JSON.stringify(customPresets, null, 2) });
+  }
+
+  function applyPresetObject(p, note) {
+    if (!p || !p.values) return;
+    const clean = sanitizePresetValues(p.values);
+    if (!clean) return;
+    pushSettingsPatch(clean);
+    applySettingsToControls();
+    document.getElementById("presetStatus").textContent = note || `Applied preset: ${p.name}`;
+  }
+
+  document.getElementById("selPreset").addEventListener("change", () => {
+    const cur = allPresets().find((p) => p.id === document.getElementById("selPreset").value);
+    document.getElementById("btnDeletePreset").disabled = !cur || Boolean(cur.builtin);
+  });
+
+  document.getElementById("btnApplyPreset").addEventListener("click", () => {
+    const id = document.getElementById("selPreset").value;
+    const p = allPresets().find((x) => x.id === id);
+    if (p) applyPresetObject(p);
+  });
+
+  document.getElementById("btnSavePreset").addEventListener("click", () => {
+    const inp = document.getElementById("inpPresetName");
+    const name = inp.value.trim();
+    if (!name) {
+      document.getElementById("presetStatus").textContent = "Enter a preset name first.";
+      inp.focus();
+      return;
+    }
+    const existing = customPresets.find((p) => p.name.toLowerCase() === name.toLowerCase());
+    const values = extractCurrentPresetValues();
+    let targetId;
+    if (existing) {
+      existing.name = name;
+      existing.values = values;
+      targetId = existing.id;
+    } else {
+      targetId = `custom:${Date.now()}`;
+      customPresets.push({ id: targetId, name, builtin: false, values });
+    }
+    inp.value = "";
+    persistCustomPresets();
+    renderPresetSelect(targetId);
+    document.getElementById("presetStatus").textContent = `Saved custom preset: ${name}`;
+  });
+
+  document.getElementById("btnDeletePreset").addEventListener("click", () => {
+    const id = document.getElementById("selPreset").value;
+    const idx = customPresets.findIndex((p) => p.id === id);
+    if (idx < 0) return;
+    const removed = customPresets.splice(idx, 1)[0];
+    persistCustomPresets();
+    renderPresetSelect(kBuiltinPresets[0].id);
+    document.getElementById("presetStatus").textContent = `Deleted preset: ${removed.name}`;
+  });
+
+  document.getElementById("btnExportPreset").addEventListener("click", () => {
+    const nameInput = document.getElementById("inpPresetName").value.trim();
+    const cur = allPresets().find((p) => p.id === document.getElementById("selPreset").value);
+    const name = nameInput || (cur && !cur.builtin ? cur.name : "ClearStreamWX_Preset");
+    const payload = {
+      format: "clearstream_wx_preset",
+      version: 1,
+      name,
+      values: extractCurrentPresetValues()
+    };
+    postToHost({ cmd: "export_preset", name, json: JSON.stringify(payload, null, 2) });
+  });
+
+  document.getElementById("btnImportPreset").addEventListener("click", () => {
+    postToHost({ cmd: "import_preset" });
+  });
+
+  renderPresetSelect();
 
   // ---- Markdown Release Notes Renderer & Update Modal ----
   function escapeHtml(s) {
@@ -1427,6 +1643,56 @@
         } else {
           document.getElementById("sbSettingsStatus").textContent = msg.error || "Failed to fetch SimBrief OFP.";
           document.getElementById("sbMiniMeta").textContent = msg.error || "Fetch failed";
+        }
+      } else if (msg.type === "presets_loaded" && msg.json) {
+        try {
+          const arr = JSON.parse(msg.json);
+          if (Array.isArray(arr)) {
+            customPresets = arr
+              .filter((p) => p && typeof p.name === "string" && sanitizePresetValues(p.values))
+              .map((p, i) => ({
+                id: typeof p.id === "string" ? p.id : `custom:${Date.now()}_${i}`,
+                name: p.name.trim() || `Preset ${i + 1}`,
+                builtin: false,
+                values: sanitizePresetValues(p.values)
+              }));
+            renderPresetSelect();
+          }
+        } catch (_) {}
+      } else if (msg.type === "preset_io") {
+        const el = document.getElementById("presetStatus");
+        if (msg.action === "export") {
+          el.textContent = msg.ok ? `Exported preset to ${msg.file}` : (msg.error || "Export failed.");
+        } else if (msg.action === "import") {
+          if (msg.ok && msg.json) {
+            try {
+              const obj = JSON.parse(msg.json);
+              const vals = sanitizePresetValues(obj.values || obj);
+              if (!vals) {
+                el.textContent = "Invalid preset JSON file.";
+              } else {
+                const baseName = (typeof obj.name === "string" && obj.name.trim())
+                  ? obj.name.trim()
+                  : String(msg.file || "Imported Preset").replace(/\.json$/i, "");
+                const existing = customPresets.find((p) => p.name.toLowerCase() === baseName.toLowerCase());
+                let targetId;
+                if (existing) {
+                  existing.values = vals;
+                  targetId = existing.id;
+                } else {
+                  targetId = `custom:${Date.now()}`;
+                  customPresets.push({ id: targetId, name: baseName, builtin: false, values: vals });
+                }
+                persistCustomPresets();
+                renderPresetSelect(targetId);
+                applyPresetObject({ name: baseName, values: vals }, `Imported & applied: ${baseName}`);
+              }
+            } catch (_) {
+              el.textContent = "Could not parse preset JSON.";
+            }
+          } else {
+            el.textContent = msg.error || "Import failed.";
+          }
         }
       } else if (msg.type === "update_info") {
         const cur = msg.current || "0.1.3";

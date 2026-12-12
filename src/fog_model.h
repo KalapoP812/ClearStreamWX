@@ -24,11 +24,17 @@ struct FogInput
     float temp_c = 15.0f;        // 2m temperature (C)
     float rain_mmh = 0.0f;       // Current precipitation rate (mm/h)
     float sfc_cloud = 0.0f;      // Lowest-layer cloud cover (0..1, 0..~400m AGL) for radiation/advection fog
-    bool enable_fog = true;      // Patch Mie volumetric fog/mist/haze
-    bool enable_atmo = true;     // Patch Rayleigh, Ozone, and Angstrom spectral haze
-    uint32_t night_fog_mode = 1; // 0 = Stock Blend, 1 = Balanced (default), 2 = Full Physical
-    float twilight_darken = 0.5f;// 0..1 twilight sky darkening strength (after sunset / before sunrise)
-    bool force_snap = false;     // Snap immediately on provider switch / session start
+    bool enable_fog = true;       // Patch Mie volumetric fog/mist/haze
+    bool enable_atmo = true;      // Patch Rayleigh, Ozone, and Angstrom spectral haze
+    uint32_t night_fog_mode = 1;  // 0 = Stock Blend, 1 = Balanced (default), 2 = Full Physical
+    uint32_t aerosol_mode = 0;    // 0 = Auto (Climate/WX), 1 = Clean Maritime, 2 = Continental, 3 = Arid/Dust
+    float twilight_darken = 0.5f; // 0..1 twilight sky darkening strength (after sunset / before sunrise)
+    float sky_clarity = 0.5f;     // 0..1 (0.5 = 1.0x reference Rayleigh scattering)
+    float ozone_strength = 0.5f;  // 0..1 (0.5 = 1.0x climatological ozone DU)
+    float haze_density = 0.5f;    // 0..1 (0.5 = 1.0x physical Koschmieder haze)
+    float sun_glare = 0.5f;       // 0..1 (0.5 = physical Mie phase g)
+    float moon_brightness = 0.5f; // 0..1 (0.5 = 1.0x stock moonlight)
+    bool force_snap = false;      // Snap immediately on provider switch / session start
 };
 
 struct FogOutput
@@ -46,6 +52,7 @@ struct FogOutput
     float mie_exp_scale = -0.83333f; // CBufferSkyAtmosphereConstant_Z reg[4].w (-1.0 / scale_height_km)
     float mie_phase_g = 0.76f;       // CBufferSkyAtmosphereConstant_Z reg[1].w
     float twilight_sun_mul = 1.0f;   // Neutral luminance multiplier for CBufferLightConstant_Z[1].xyz at twilight
+    float moon_mul = 1.0f;           // Neutral luminance multiplier for CBufferLightConstant_Z[3].xyz at night
 };
 
 // Climatological total ozone column (Dobson Units) by latitude and day-of-year:
@@ -95,15 +102,17 @@ inline double fog_solar_elevation_sin(double lat_deg, double lon_deg, int64_t ut
 inline float compute_target_visibility_km(const FogInput &in)
 {
     const float rh = std::clamp(in.rh_pct, 10.0f, 100.0f);
-    float vis_rh_km = 45.0f;
+    float vis_rh_km = 50.0f;
     if (rh >= 98.0f)
-        vis_rh_km = 0.45f + (100.0f - rh) * 0.25f;
+        vis_rh_km = 0.40f + (100.0f - rh) * 0.30f;  // 0.40 .. 1.00 km (dense fog)
     else if (rh >= 94.0f)
-        vis_rh_km = 0.95f + (98.0f - rh) * 0.75f;  // 0.95 .. 3.95 km (fog -> mist)
-    else if (rh >= 85.0f)
-        vis_rh_km = 3.95f + (94.0f - rh) * 0.95f;  // 3.95 .. 12.5 km (mist -> haze)
-    else if (rh >= 60.0f)
-        vis_rh_km = 12.5f + (85.0f - rh) * 1.15f;  // 12.5 .. 41.25 km (haze -> clear)
+        vis_rh_km = 1.00f + (98.0f - rh) * 0.90f;   // 1.00 .. 4.60 km (fog -> mist)
+    else if (rh >= 88.0f)
+        vis_rh_km = 4.60f + (94.0f - rh) * 2.25f;   // 4.60 .. 18.1 km (mist -> light haze)
+    else if (rh >= 72.0f)
+        vis_rh_km = 18.1f + (88.0f - rh) * 1.40f;   // 18.1 .. 40.5 km (light haze -> clear)
+    else if (rh >= 55.0f)
+        vis_rh_km = 40.5f + (72.0f - rh) * 0.55f;   // 40.5 .. 49.85 km (clear -> crisp)
 
     float vis_sfc_km = 50.0f;
     if (in.sfc_cloud > 0.25f)
@@ -143,6 +152,7 @@ public:
         albedo_ = 0.93f;
         phase_g_ = 0.76f;
         angstrom_ = 1.1f;
+        dust_warm_ = 0.0f;
         ozone_du_ = 300.0f;
         last_lat_ = 0.0;
         last_lon_ = 0.0;
@@ -158,8 +168,11 @@ public:
         const float target_ozone_du = compute_ozone_column_du(lat_deg, sim_utc_s);
         const float target_vis_km = in.valid ? compute_target_visibility_km(in) : 28.0f;
 
-        // Koschmieder relation: extinction (km^-1) = 3.912 / visibility_km
-        float target_ext = std::clamp(3.912f / target_vis_km - 0.015f, 0.004f, 14.0f);
+        // Koschmieder relation: extinction (km^-1) = 3.912 / visibility_km, scaled by user haze_density
+        // 0% = 0.25x (ultra-crisp), 50% = 1.0x (physical), 100% = 2.0x (thicker aerial haze)
+        const float hd = std::clamp(in.haze_density, 0.0f, 1.0f);
+        const float haze_mul = (hd <= 0.5f) ? std::exp2((hd - 0.5f) * 4.0f) : std::exp2((hd - 0.5f) * 2.0f);
+        float target_ext = std::clamp((3.912f / target_vis_km - 0.015f) * haze_mul, 0.004f, 14.0f);
 
         // Scale height (km): dense fog hugs the ground (0.22..0.40 km), mist 0.40..0.75 km, haze 0.75..1.20 km
         float target_sh_km = 1.20f;
@@ -179,12 +192,54 @@ public:
             target_sh_km = 0.75f + t * 0.45f;
         }
 
+        // Aerosol Air Mass Profile (base clear/haze scattering character before water-droplet fog blend):
+        //   0 = Auto (climate/weather: arid dust in hot dry air, clean maritime in cool/humid/rainy/high-lat, continental otherwise)
+        //   1 = Clean Maritime (bright, high-albedo sea-salt/clean air)
+        //   2 = Continental (classic bluish mid-latitude horizon haze)
+        //   3 = Arid / Dust & Smoke (warm absorbing desert/smog/wildfire haze)
+        float base_albedo = 0.915f;
+        float base_g = 0.76f;
+        float base_angstrom = 1.15f;
+        float base_dust_warm = 0.0f;
+        if (in.aerosol_mode == 1u)
+        {
+            base_albedo = 0.965f;
+            base_g = 0.74f;
+            base_angstrom = 0.85f;
+            base_dust_warm = 0.0f;
+        }
+        else if (in.aerosol_mode == 3u)
+        {
+            base_albedo = 0.855f;
+            base_g = 0.80f;
+            base_angstrom = 0.40f;
+            base_dust_warm = 1.0f;
+        }
+        else if (in.aerosol_mode == 0u)
+        {
+            const float rh = std::clamp(in.rh_pct, 5.0f, 100.0f);
+            const float abs_lat = std::isfinite(lat_deg) ? static_cast<float>(std::abs(lat_deg)) : 40.0f;
+            const float hot_w = std::clamp((in.temp_c - 22.0f) / 14.0f, 0.0f, 1.0f);
+            const float dry_w = std::clamp((46.0f - rh) / 26.0f, 0.0f, 1.0f);
+            const float washout_w = std::clamp(in.rain_mmh / 1.5f, 0.0f, 1.0f);
+            const float arid_w = hot_w * dry_w * (1.0f - washout_w);
+            const float humid_w = std::clamp((rh - 70.0f) / 20.0f, 0.0f, 1.0f);
+            const float polar_w = std::clamp((abs_lat - 50.0f) / 18.0f, 0.0f, 1.0f);
+            const float maritime_w = std::clamp(std::max({ humid_w * 0.75f, polar_w, washout_w }), 0.0f, 1.0f) * (1.0f - arid_w);
+            const float cont_w = std::max(0.0f, 1.0f - arid_w - maritime_w);
+            base_albedo = cont_w * 0.915f + maritime_w * 0.965f + arid_w * 0.855f;
+            base_g = cont_w * 0.76f + maritime_w * 0.74f + arid_w * 0.80f;
+            base_angstrom = cont_w * 1.15f + maritime_w * 0.85f + arid_w * 0.40f;
+            base_dust_warm = arid_w;
+        }
+
         // Fog/mist (large water droplets): neutral white (Angstrom ~ 0.05), high albedo (0.985), forward-peaked (g=0.84)
-        // Dry continental haze (fine aerosols): Angstrom ~ 1.15 (bluish scatter), albedo ~ 0.915, g=0.76
         const float fog_frac = std::clamp((6.0f - target_vis_km) / 5.0f, 0.0f, 1.0f);
-        float target_albedo = 0.915f + 0.070f * fog_frac;
-        const float target_g = 0.76f + 0.08f * fog_frac;
-        const float target_angstrom = 1.15f * (1.0f - fog_frac) + 0.05f * fog_frac;
+        float target_albedo = base_albedo + (0.985f - base_albedo) * fog_frac;
+        const float glare_off = (std::clamp(in.sun_glare, 0.0f, 1.0f) - 0.5f) * 0.24f;
+        const float target_g = std::clamp(base_g + (0.84f - base_g) * fog_frac + glare_off, 0.50f, 0.88f);
+        const float target_angstrom = base_angstrom * (1.0f - fog_frac) + 0.05f * fog_frac;
+        const float target_dust_warm = base_dust_warm * (1.0f - fog_frac);
 
         const double sin_el = fog_solar_elevation_sin(lat_deg, lon_deg, sim_utc_s);
         const float night_u = static_cast<float>(std::clamp((0.02 - sin_el) / 0.14, 0.0, 1.0));
@@ -230,6 +285,7 @@ public:
             albedo_ = target_albedo;
             phase_g_ = target_g;
             angstrom_ = target_angstrom;
+            dust_warm_ = target_dust_warm;
             ozone_du_ = target_ozone_du;
             mie_blend_ = target_mie_blend;
             initialized_ = true;
@@ -246,6 +302,7 @@ public:
                 albedo_ += (target_albedo - albedo_) * alpha;
                 phase_g_ += (target_g - phase_g_) * alpha;
                 angstrom_ += (target_angstrom - angstrom_) * alpha;
+                dust_warm_ += (target_dust_warm - dust_warm_) * alpha;
                 ozone_du_ += (target_ozone_du - ozone_du_) * alpha;
                 mie_blend_ += (target_mie_blend - mie_blend_) * alpha;
             }
@@ -258,20 +315,30 @@ public:
         const float ext = std::clamp(std::exp(log_ext_), 0.004f, 14.0f);
         const float scat = ext * albedo_;
 
-        // Angstrom spectral scaling when atmosphere scattering is enabled; subtle neutral tint otherwise
+        // Angstrom spectral scaling + warm dust/smoke blue-channel absorption when atmosphere scattering is enabled
         const float ae = in.enable_atmo ? angstrom_ : (0.25f * (1.0f - fog_frac));
+        const float dust_scat_rgb[3] = { 1.0f + 0.04f * dust_warm_, 1.0f, 1.0f - 0.14f * dust_warm_ };
         for (int c = 0; c < 3; ++c)
         {
             const float spec = std::exp2(ae * kAerosolSpectralLog2[c]);
-            out.mie_scat_rgb[c] = scat * spec;
+            const float warm = in.enable_atmo ? dust_scat_rgb[c] : 1.0f;
+            out.mie_scat_rgb[c] = scat * spec * warm;
             out.mie_ext_rgb[c] = ext * spec;
         }
 
-        const float oz_scale = ozone_du_ / 300.0f;
+        // Ozone Chappuis absorption (climatological DU * user sunset richness) and Rayleigh scattering
+        // (reference Bodhaine * user sky clarity * subtle temperature air-density factor)
+        const float oz_user = 0.50f + 1.00f * std::clamp(in.ozone_strength, 0.0f, 1.0f);
+        const float oz_scale = (ozone_du_ / 300.0f) * oz_user;
+        const float ray_user = 0.75f + 0.50f * std::clamp(in.sky_clarity, 0.0f, 1.0f);
+        const float rho_fac = in.valid
+            ? std::clamp(288.15f / (std::clamp(in.temp_c, -45.0f, 50.0f) + 273.15f), 0.94f, 1.06f)
+            : 1.0f;
+        const float ray_scale = ray_user * rho_fac;
         for (int c = 0; c < 3; ++c)
         {
             out.ozone_rgb[c] = kRefOzoneRgb[c] * oz_scale;
-            out.rayleigh_rgb[c] = kRefRayleighRgb[c];
+            out.rayleigh_rgb[c] = kRefRayleighRgb[c] * ray_scale;
         }
 
         // Neutral twilight brightness reduction (scales CBufferLightConstant_Z[1].xyz sun illuminance uniformly
@@ -280,6 +347,14 @@ public:
         const float twi_u = static_cast<float>(std::clamp((0.01 - sin_el) / 0.15, 0.0, 1.0));
         const float twi_s = twi_u * twi_u * (3.0f - 2.0f * twi_u);
         out.twilight_sun_mul = 1.0f - (0.88f * twi_strength) * twi_s;
+
+        // Night moonlight brightness multiplier (scales CBufferLightConstant_Z[3].xyz moon illuminance idempotently)
+        const float mb = std::clamp(in.moon_brightness, 0.0f, 1.0f);
+        const float moon_user = (mb <= 0.5f) ? (0.15f + (mb / 0.5f) * 0.85f) : (1.0f + ((mb - 0.5f) / 0.5f) * 0.85f);
+        const float ovc_dim = (in.valid && in.enable_atmo && in.sfc_cloud > 0.45f)
+            ? (1.0f - 0.30f * std::clamp((in.sfc_cloud - 0.45f) / 0.55f, 0.0f, 1.0f))
+            : 1.0f;
+        out.moon_mul = std::clamp(moon_user * ovc_dim, 0.10f, 2.0f);
 
         out.active = true;
         out.patch_atmo = in.enable_atmo;
@@ -299,6 +374,7 @@ private:
     float albedo_ = 0.93f;
     float phase_g_ = 0.76f;
     float angstrom_ = 1.1f;
+    float dust_warm_ = 0.0f;
     float ozone_du_ = 300.0f;
     float mie_blend_ = 1.0f;
     double last_lat_ = 0.0;

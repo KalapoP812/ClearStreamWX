@@ -90,8 +90,20 @@ inline WeatherSettings load_settings_ini()
                 s.inject_atmosphere = f > 0.0f;
             else if (key == "night_fog_mode")
                 s.night_fog_mode = static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(f)), 0, 2));
+            else if (key == "aerosol_mode")
+                s.aerosol_mode = static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(f)), 0, 3));
             else if (key == "twilight_darken")
                 s.twilight_darken = std::clamp(f, 0.0f, 1.0f);
+            else if (key == "sky_clarity")
+                s.sky_clarity = std::clamp(f, 0.0f, 1.0f);
+            else if (key == "ozone_strength")
+                s.ozone_strength = std::clamp(f, 0.0f, 1.0f);
+            else if (key == "haze_density")
+                s.haze_density = std::clamp(f, 0.0f, 1.0f);
+            else if (key == "sun_glare")
+                s.sun_glare = std::clamp(f, 0.0f, 1.0f);
+            else if (key == "moon_brightness")
+                s.moon_brightness = std::clamp(f, 0.0f, 1.0f);
             else if (key == "historical")
                 s.historical = f > 0.0f;
             else if (key == "scatter")
@@ -136,7 +148,13 @@ inline bool save_settings_ini(const WeatherSettings &s)
     out << "inject_fog = " << (s.inject_fog ? 1 : 0) << "\n";
     out << "inject_atmosphere = " << (s.inject_atmosphere ? 1 : 0) << "\n";
     out << "night_fog_mode = " << s.night_fog_mode << "\n";
+    out << "aerosol_mode = " << std::min(s.aerosol_mode, 3u) << "\n";
     out << "twilight_darken = " << s.twilight_darken << "\n";
+    out << "sky_clarity = " << s.sky_clarity << "\n";
+    out << "ozone_strength = " << s.ozone_strength << "\n";
+    out << "haze_density = " << s.haze_density << "\n";
+    out << "sun_glare = " << s.sun_glare << "\n";
+    out << "moon_brightness = " << s.moon_brightness << "\n";
     out << "historical = " << (s.historical ? 1 : 0) << "\n";
     out << "scatter = " << s.scatter << "\n";
     out << "cell_blend = " << s.cell_blend << "\n";
@@ -217,7 +235,13 @@ public:
         view_->inject_fog = s.inject_fog ? 1u : 0u;
         view_->inject_atmosphere = s.inject_atmosphere ? 1u : 0u;
         view_->night_fog_mode = std::min(s.night_fog_mode, 2u);
+        view_->aerosol_mode = std::min(s.aerosol_mode, 3u);
         view_->twilight_darken = s.twilight_darken;
+        view_->sky_clarity = s.sky_clarity;
+        view_->ozone_strength = s.ozone_strength;
+        view_->haze_density = s.haze_density;
+        view_->sun_glare = s.sun_glare;
+        view_->moon_brightness = s.moon_brightness;
         view_->historical = s.historical ? 1u : 0u;
         view_->scatter = s.scatter;
         view_->cell_blend = s.cell_blend;
@@ -247,7 +271,13 @@ public:
         s.inject_fog = view_->inject_fog != 0;
         s.inject_atmosphere = view_->inject_atmosphere != 0;
         s.night_fog_mode = std::min(view_->night_fog_mode, 2u);
+        s.aerosol_mode = std::min(view_->aerosol_mode, 3u);
         s.twilight_darken = std::clamp(view_->twilight_darken, 0.0f, 1.0f);
+        s.sky_clarity = std::clamp(view_->sky_clarity, 0.0f, 1.0f);
+        s.ozone_strength = std::clamp(view_->ozone_strength, 0.0f, 1.0f);
+        s.haze_density = std::clamp(view_->haze_density, 0.0f, 1.0f);
+        s.sun_glare = std::clamp(view_->sun_glare, 0.0f, 1.0f);
+        s.moon_brightness = std::clamp(view_->moon_brightness, 0.0f, 1.0f);
         s.historical = view_->historical != 0;
         s.scatter = std::clamp(view_->scatter, 0.0f, 1.0f);
         s.cell_blend = std::clamp(view_->cell_blend, 0.0f, 1.0f);

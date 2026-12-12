@@ -603,7 +603,13 @@ void sim_worker()
             static bool prev_fog_active = false;
             static cswx::Provider prev_fog_prov = cswx::Provider::DwdIcon;
             static uint32_t prev_night_fog_mode = 1;
+            static uint32_t prev_aerosol_mode = 0;
             static float prev_twilight_darken = -1.0f;
+            static float prev_sky_clarity = -1.0f;
+            static float prev_ozone_strength = -1.0f;
+            static float prev_haze_density = -1.0f;
+            static float prev_sun_glare = -1.0f;
+            static float prev_moon_brightness = -1.0f;
             if (session_on && s.dynamic_clouds && (s.inject_fog || s.inject_atmosphere) && std::isfinite(use_lat) &&
                 std::isfinite(use_lon))
             {
@@ -611,10 +617,22 @@ void sim_worker()
                 fin.enable_fog = s.inject_fog;
                 fin.enable_atmo = s.inject_atmosphere;
                 fin.night_fog_mode = s.night_fog_mode;
+                fin.aerosol_mode = s.aerosol_mode;
                 fin.twilight_darken = s.twilight_darken;
+                fin.sky_clarity = s.sky_clarity;
+                fin.ozone_strength = s.ozone_strength;
+                fin.haze_density = s.haze_density;
+                fin.sun_glare = s.sun_glare;
+                fin.moon_brightness = s.moon_brightness;
                 fin.force_snap = !prev_fog_active || (prev_fog_prov != s.provider) ||
                                  (prev_night_fog_mode != s.night_fog_mode) ||
-                                 (std::abs(prev_twilight_darken - s.twilight_darken) > 0.005f);
+                                 (prev_aerosol_mode != s.aerosol_mode) ||
+                                 (std::abs(prev_twilight_darken - s.twilight_darken) > 0.005f) ||
+                                 (std::abs(prev_sky_clarity - s.sky_clarity) > 0.005f) ||
+                                 (std::abs(prev_ozone_strength - s.ozone_strength) > 0.005f) ||
+                                 (std::abs(prev_haze_density - s.haze_density) > 0.005f) ||
+                                 (std::abs(prev_sun_glare - s.sun_glare) > 0.005f) ||
+                                 (std::abs(prev_moon_brightness - s.moon_brightness) > 0.005f);
                 if (s.inject_fog)
                 {
                     if (s.provider == cswx::Provider::DwdIcon)
@@ -650,7 +668,13 @@ void sim_worker()
                     prev_fog_active = true;
                     prev_fog_prov = s.provider;
                     prev_night_fog_mode = s.night_fog_mode;
+                    prev_aerosol_mode = s.aerosol_mode;
                     prev_twilight_darken = s.twilight_darken;
+                    prev_sky_clarity = s.sky_clarity;
+                    prev_ozone_strength = s.ozone_strength;
+                    prev_haze_density = s.haze_density;
+                    prev_sun_glare = s.sun_glare;
+                    prev_moon_brightness = s.moon_brightness;
                     const double wall_s = static_cast<double>(GetTickCount64()) * 0.001;
                     const int64_t eff_utc = (utc > 0) ? utc : static_cast<int64_t>(std::time(nullptr));
                     const cswx::FogOutput fo = g_fog_tracker.update(use_lat, use_lon, eff_utc, wall_s, fin);
@@ -2095,15 +2119,19 @@ void patch_fog_cbs_batch(reshade::api::device *dev, const std::vector<FrameWetCb
     }
 }
 
-void patch_twilight_light_cbs_batch(reshade::api::device *dev, const std::vector<FrameWetCb> &cbs, float sun_mul)
+void patch_twilight_light_cbs_batch(reshade::api::device *dev, const std::vector<FrameWetCb> &cbs, float sun_mul,
+                                    float moon_mul)
 {
-    if (!dev || cbs.empty() || !(sun_mul > 0.0f && sun_mul < 0.995f))
+    const bool patch_sun = (sun_mul > 0.0f && sun_mul < 0.995f);
+    const bool patch_moon = (moon_mul > 0.0f && std::abs(moon_mul - 1.0f) > 0.005f);
+    if (!dev || cbs.empty() || (!patch_sun && !patch_moon))
         return;
     // CBufferLightConstant_Z (176 bytes, 256-byte CBV) in SkyAtmosphere passes:
-    //   reg[0].xyz (off +0):  sun_dir (unit vector) [fingerprint]
-    //   reg[1].xyz (off +16): sun_illuminance_rgb   [neutral brightness scale]
+    //   reg[0].xyz (off +0):  sun_dir (unit vector)  [fingerprint]
+    //   reg[1].xyz (off +16): sun_illuminance_rgb    [neutral twilight brightness scale]
     //   reg[2].xyz (off +32): moon_dir (unit vector) [fingerprint]
-    constexpr uint64_t kLightMapEnd = 48ULL;
+    //   reg[3].xyz (off +48): moon_illuminance_rgb   [neutral night moonlight scale]
+    constexpr uint64_t kLightMapEnd = 64ULL;
     const size_t n = cbs.size();
     for (size_t i = 0; i < n; ++i)
     {
@@ -2158,10 +2186,11 @@ void patch_twilight_light_cbs_batch(reshade::api::device *dev, const std::vector
                 continue;
 
             uint8_t *cb = base + (cbs[j].offset - min_off);
-            float sdir[3] = {}, scol[3] = {}, mdir[3] = {};
+            float sdir[3] = {}, scol[3] = {}, mdir[3] = {}, mcol[3] = {};
             std::memcpy(sdir, cb + 0ULL, 12);
             std::memcpy(scol, cb + 16ULL, 12);
             std::memcpy(mdir, cb + 32ULL, 12);
+            std::memcpy(mcol, cb + 48ULL, 12);
             const float slen2 = sdir[0] * sdir[0] + sdir[1] * sdir[1] + sdir[2] * sdir[2];
             const float mlen2 = mdir[0] * mdir[0] + mdir[1] * mdir[1] + mdir[2] * mdir[2];
             if (!(slen2 >= 0.96f && slen2 <= 1.04f && mlen2 >= 0.96f && mlen2 <= 1.04f))
@@ -2169,23 +2198,30 @@ void patch_twilight_light_cbs_batch(reshade::api::device *dev, const std::vector
             if (!(std::isfinite(scol[0]) && std::isfinite(scol[1]) && std::isfinite(scol[2]) &&
                   scol[0] >= 0.0f && scol[1] >= 0.0f && scol[2] >= 0.0f && scol[0] < 1e6f))
                 continue;
+            const bool valid_moon = std::isfinite(mcol[0]) && std::isfinite(mcol[1]) && std::isfinite(mcol[2]) &&
+                                    mcol[0] >= 0.0f && mcol[1] >= 0.0f && mcol[2] >= 0.0f && mcol[0] < 1e6f;
 
-            // Idempotent LightCB scaling: cache (buf, offset) -> (stock orig, last written) so
-            // multi-pass / multi-command-list execution in the same frame NEVER double-multiplies
-            // scol *= sun_mul (which caused sunrise/sunset sky brightness flicker).
+            // Idempotent LightCB scaling: cache (buf, offset) -> (stock orig, last written) for both
+            // sun and moon so multi-pass / multi-command-list execution NEVER compounds multipliers.
             struct LightCbCacheEntry
             {
                 uint64_t buf = 0;
                 uint64_t offset = 0;
-                float orig[3] = {};
-                float written[3] = {};
+                bool has_sun = false;
+                bool has_moon = false;
+                float orig_sun[3] = {};
+                float written_sun[3] = {};
+                float orig_moon[3] = {};
+                float written_moon[3] = {};
             };
             static std::mutex s_light_cache_mutex;
             static std::array<LightCbCacheEntry, 32> s_light_cache{};
             static size_t s_light_cache_next = 0;
 
-            float desired[3] = {};
-            bool need_write = true;
+            float desired_sun[3] = {};
+            float desired_moon[3] = {};
+            bool need_write_sun = false;
+            bool need_write_moon = false;
             {
                 const std::lock_guard lck(s_light_cache_mutex);
                 LightCbCacheEntry *slot = nullptr;
@@ -2206,41 +2242,71 @@ void patch_twilight_light_cbs_batch(reshade::api::device *dev, const std::vector
                     }
                     return true;
                 };
-                if (slot && approx_eq(scol, slot->written))
+                if (!slot)
                 {
-                    // Already patched by us: recompute from original stock value (never compound!)
-                    for (int c = 0; c < 3; ++c)
-                        desired[c] = slot->orig[c] * sun_mul;
-                    if (approx_eq(scol, desired))
+                    slot = &s_light_cache[s_light_cache_next++ & 31u];
+                    *slot = LightCbCacheEntry{};
+                    slot->buf = buf;
+                    slot->offset = cbs[j].offset;
+                }
+                if (patch_sun)
+                {
+                    if (slot->has_sun && approx_eq(scol, slot->written_sun))
                     {
-                        need_write = false;
+                        for (int c = 0; c < 3; ++c)
+                            desired_sun[c] = slot->orig_sun[c] * sun_mul;
+                        if (!approx_eq(scol, desired_sun))
+                        {
+                            for (int c = 0; c < 3; ++c)
+                                slot->written_sun[c] = desired_sun[c];
+                            need_write_sun = true;
+                        }
                     }
                     else
                     {
+                        slot->has_sun = true;
                         for (int c = 0; c < 3; ++c)
-                            slot->written[c] = desired[c];
+                        {
+                            slot->orig_sun[c] = scol[c];
+                            desired_sun[c] = scol[c] * sun_mul;
+                            slot->written_sun[c] = desired_sun[c];
+                        }
+                        need_write_sun = true;
                     }
                 }
-                else
+                if (patch_moon && valid_moon)
                 {
-                    // Fresh stock value written by MSFS for this frame
-                    if (!slot)
-                        slot = &s_light_cache[s_light_cache_next++ & 31u];
-                    slot->buf = buf;
-                    slot->offset = cbs[j].offset;
-                    for (int c = 0; c < 3; ++c)
+                    if (slot->has_moon && approx_eq(mcol, slot->written_moon))
                     {
-                        slot->orig[c] = scol[c];
-                        desired[c] = scol[c] * sun_mul;
-                        slot->written[c] = desired[c];
+                        for (int c = 0; c < 3; ++c)
+                            desired_moon[c] = slot->orig_moon[c] * moon_mul;
+                        if (!approx_eq(mcol, desired_moon))
+                        {
+                            for (int c = 0; c < 3; ++c)
+                                slot->written_moon[c] = desired_moon[c];
+                            need_write_moon = true;
+                        }
+                    }
+                    else
+                    {
+                        slot->has_moon = true;
+                        for (int c = 0; c < 3; ++c)
+                        {
+                            slot->orig_moon[c] = mcol[c];
+                            desired_moon[c] = mcol[c] * moon_mul;
+                            slot->written_moon[c] = desired_moon[c];
+                        }
+                        need_write_moon = true;
                     }
                 }
             }
-            if (need_write)
-                std::memcpy(cb + 16ULL, desired, 12);
-            if (!g_light_logged_patch.exchange(true, std::memory_order_relaxed))
+            if (need_write_sun)
+                std::memcpy(cb + 16ULL, desired_sun, 12);
+            if (need_write_moon)
+                std::memcpy(cb + 48ULL, desired_moon, 12);
+            if ((need_write_sun || need_write_moon) && !g_light_logged_patch.exchange(true, std::memory_order_relaxed))
             {
-                log_msg("twilight sky brightness patch active (LightCB[1].xyz *= %.2f)", sun_mul);
+                log_msg("sky light CB patch active (sun*=%.2f moon*=%.2f)", sun_mul, moon_mul);
             }
         }
         dev->unmap_buffer_region({ buf });
@@ -2887,13 +2953,17 @@ void on_execute_command_list(reshade::api::command_queue *queue, reshade::api::c
             if (!tl_l_snap.empty())
             {
                 float sun_mul = 1.0f;
+                float moon_mul = 1.0f;
                 {
                     const std::lock_guard flock(g_fog_param_mutex);
                     if (g_fog_target.patch_atmo)
+                    {
                         sun_mul = g_fog_target.twilight_sun_mul;
+                        moon_mul = g_fog_target.moon_mul;
+                    }
                 }
-                if (sun_mul < 0.995f)
-                    patch_twilight_light_cbs_batch(dev, tl_l_snap, sun_mul);
+                if (sun_mul < 0.995f || std::abs(moon_mul - 1.0f) > 0.005f)
+                    patch_twilight_light_cbs_batch(dev, tl_l_snap, sun_mul, moon_mul);
             }
         }
     }
@@ -4737,9 +4807,10 @@ void handle_atmo_table(reshade::api::command_list *cmd, const BoundSlot &cb_tbl)
         return;
 
     // Dual-patch: patch immediately AND queue for execute_command_list right before GPU submission
+    const bool need_light = fo.patch_atmo && (fo.twilight_sun_mul < 0.995f || std::abs(fo.moon_mul - 1.0f) > 0.005f);
     patch_fog_cbs_batch(cmd->get_device(), tl_cands, fo);
-    if (fo.patch_atmo && fo.twilight_sun_mul < 0.995f)
-        patch_twilight_light_cbs_batch(cmd->get_device(), tl_cands, fo.twilight_sun_mul);
+    if (need_light)
+        patch_twilight_light_cbs_batch(cmd->get_device(), tl_cands, fo.twilight_sun_mul, fo.moon_mul);
     {
         const std::lock_guard wlock(g_wet_exec_mutex);
         for (const auto &c : tl_cands)
@@ -4758,7 +4829,7 @@ void handle_atmo_table(reshade::api::command_list *cmd, const BoundSlot &cb_tbl)
         }
         if (!g_pending_fog_cbs.empty())
             g_has_pending_fog_cbs.store(true, std::memory_order_release);
-        if (fo.patch_atmo && fo.twilight_sun_mul < 0.995f)
+        if (need_light)
         {
             for (const auto &c : tl_cands)
             {

@@ -74,7 +74,7 @@ target_include_directories(ClearStreamWXApp PRIVATE
 target_link_libraries(ClearStreamWXApp PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/webview2/build/native/x64/WebView2LoaderStatic.lib"
     openjp2 bz2_static aec_static
-    comctl32 shell32 ole32 oleaut32 winhttp dwmapi shlwapi)
+    comctl32 comdlg32 shell32 ole32 oleaut32 winhttp dwmapi shlwapi)
 target_compile_features(ClearStreamWXApp PRIVATE cxx_std_20)
 target_compile_definitions(ClearStreamWXApp PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE OPJ_STATIC)
 target_compile_options(ClearStreamWXApp PRIVATE /W4 /permissive- /utf-8)

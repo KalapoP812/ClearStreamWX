@@ -9,6 +9,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <commdlg.h>
 #include <dwmapi.h>
 #include <objbase.h>
 #include <shellapi.h>
@@ -309,6 +310,21 @@ std::filesystem::path simbrief_cache_path()
     return cswx::data_dir() / "simbrief_cache.json";
 }
 
+std::filesystem::path presets_path()
+{
+    return cswx::data_dir() / "presets.json";
+}
+
+void push_saved_presets_to_ui()
+{
+    std::ifstream in(presets_path(), std::ios::binary);
+    if (!in.is_open())
+        return;
+    const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (!raw.empty())
+        post_json_to_ui("{\"type\":\"presets_loaded\",\"json\":\"" + json_escape(raw) + "\"}");
+}
+
 bool winhttp_get_utf8(const std::wstring &host, const std::wstring &path, std::string &out_body, std::string &out_err,
                       const wchar_t *extra_headers = nullptr)
 {
@@ -581,7 +597,9 @@ std::string build_telemetry_json(const cswx::SharedState *st, bool include_setti
             sbuf, sizeof(sbuf),
             ",\"settings\":{\"dynamic_clouds\":%s,\"provider\":%u,\"icon_eu\":%s,\"inject_snow\":%s,"
             "\"persistent_wetness\":%s,\"inject_fog\":%s,\"inject_atmosphere\":%s,"
-            "\"night_fog_mode\":%u,\"twilight_darken\":%.3f,\"historical\":%s,\"scatter\":%.3f,\"cell_blend\":%.3f,"
+            "\"night_fog_mode\":%u,\"aerosol_mode\":%u,\"twilight_darken\":%.3f,\"sky_clarity\":%.3f,"
+            "\"ozone_strength\":%.3f,\"haze_density\":%.3f,\"sun_glare\":%.3f,\"moon_brightness\":%.3f,"
+            "\"historical\":%s,\"scatter\":%.3f,\"cell_blend\":%.3f,"
             "\"grid_smooth\":%.3f,\"cloud_structure\":%.3f,\"vert_bleed\":%.3f,\"map_smooth\":%.3f,"
             "\"map_layer_precip\":%s,\"map_layer_clouds\":%s,\"map_layer_snow\":%s,\"map_cloud_band\":%u,"
             "\"simbrief_user\":\"%s\"}",
@@ -589,7 +607,9 @@ std::string build_telemetry_json(const cswx::SharedState *st, bool include_setti
             g_settings.icon_eu ? "true" : "false", g_settings.inject_snow ? "true" : "false",
             g_settings.persistent_wetness ? "true" : "false", g_settings.inject_fog ? "true" : "false",
             g_settings.inject_atmosphere ? "true" : "false",
-            static_cast<unsigned>(g_settings.night_fog_mode), g_settings.twilight_darken,
+            static_cast<unsigned>(g_settings.night_fog_mode), static_cast<unsigned>(std::min(g_settings.aerosol_mode, 3u)),
+            g_settings.twilight_darken, g_settings.sky_clarity, g_settings.ozone_strength, g_settings.haze_density,
+            g_settings.sun_glare, g_settings.moon_brightness,
             g_settings.historical ? "true" : "false",
             g_settings.scatter, g_settings.cell_blend, g_settings.grid_smooth, g_settings.cloud_structure,
             g_settings.vert_bleed, g_settings.map_smooth,
@@ -691,6 +711,7 @@ void handle_ui_message(const std::string &msg)
             post_json_to_ui(build_telemetry_json(nullptr, true));
         }
         push_cached_simbrief_to_ui();
+        push_saved_presets_to_ui();
         if (!g_settings.simbrief_user.empty())
             start_simbrief_fetch(g_settings.simbrief_user);
         push_viewport_wx(true);
@@ -718,8 +739,20 @@ void handle_ui_message(const std::string &msg)
             g_settings.inject_atmosphere = bval;
         if (json_get_double(msg, "night_fog_mode", dval))
             g_settings.night_fog_mode = static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(dval)), 0, 2));
+        if (json_get_double(msg, "aerosol_mode", dval))
+            g_settings.aerosol_mode = static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(dval)), 0, 3));
         if (json_get_double(msg, "twilight_darken", dval))
             g_settings.twilight_darken = std::clamp(static_cast<float>(dval), 0.0f, 1.0f);
+        if (json_get_double(msg, "sky_clarity", dval))
+            g_settings.sky_clarity = std::clamp(static_cast<float>(dval), 0.0f, 1.0f);
+        if (json_get_double(msg, "ozone_strength", dval))
+            g_settings.ozone_strength = std::clamp(static_cast<float>(dval), 0.0f, 1.0f);
+        if (json_get_double(msg, "haze_density", dval))
+            g_settings.haze_density = std::clamp(static_cast<float>(dval), 0.0f, 1.0f);
+        if (json_get_double(msg, "sun_glare", dval))
+            g_settings.sun_glare = std::clamp(static_cast<float>(dval), 0.0f, 1.0f);
+        if (json_get_double(msg, "moon_brightness", dval))
+            g_settings.moon_brightness = std::clamp(static_cast<float>(dval), 0.0f, 1.0f);
         if (json_get_bool(msg, "historical", bval))
             g_settings.historical = bval;
         if (json_get_double(msg, "scatter", dval))
@@ -821,6 +854,86 @@ void handle_ui_message(const std::string &msg)
     {
         std::error_code ec;
         std::filesystem::remove(simbrief_cache_path(), ec);
+    }
+    else if (cmd == "save_presets")
+    {
+        std::string payload;
+        if (json_get_string(msg, "json", payload))
+        {
+            std::ofstream out(presets_path(), std::ios::binary | std::ios::trunc);
+            if (out.is_open())
+                out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        }
+    }
+    else if (cmd == "export_preset")
+    {
+        std::string name = "ClearStreamWX_Preset";
+        std::string payload;
+        json_get_string(msg, "name", name);
+        if (json_get_string(msg, "json", payload))
+        {
+            std::string safe;
+            for (char c : name)
+            {
+                if (std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == ' ')
+                    safe.push_back(c);
+            }
+            if (safe.empty())
+                safe = "ClearStreamWX_Preset";
+            wchar_t file_buf[MAX_PATH] = {};
+            const std::wstring def_name = utf8_to_wide(safe + ".json");
+            wcsncpy_s(file_buf, def_name.c_str(), _TRUNCATE);
+
+            OPENFILENAMEW ofn = {};
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = g_hwnd;
+            ofn.lpstrFilter = L"ClearStream WX Preset (*.json)\0*.json\0All Files (*.*)\0*.*\0";
+            ofn.lpstrFile = file_buf;
+            ofn.nMaxFile = MAX_PATH;
+            ofn.lpstrDefExt = L"json";
+            ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+            if (GetSaveFileNameW(&ofn))
+            {
+                std::ofstream out(std::filesystem::path(file_buf), std::ios::binary | std::ios::trunc);
+                if (out.is_open())
+                {
+                    out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+                    const std::string fname = std::filesystem::path(file_buf).filename().string();
+                    post_json_to_ui("{\"type\":\"preset_io\",\"ok\":true,\"action\":\"export\",\"file\":\"" +
+                                    json_escape(fname) + "\"}");
+                }
+                else
+                {
+                    post_json_to_ui("{\"type\":\"preset_io\",\"ok\":false,\"action\":\"export\",\"error\":\"Could not write file\"}");
+                }
+            }
+        }
+    }
+    else if (cmd == "import_preset")
+    {
+        wchar_t file_buf[MAX_PATH] = {};
+        OPENFILENAMEW ofn = {};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = g_hwnd;
+        ofn.lpstrFilter = L"ClearStream WX Preset (*.json)\0*.json\0All Files (*.*)\0*.*\0";
+        ofn.lpstrFile = file_buf;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if (GetOpenFileNameW(&ofn))
+        {
+            std::ifstream in(std::filesystem::path(file_buf), std::ios::binary);
+            if (in.is_open())
+            {
+                const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                const std::string fname = std::filesystem::path(file_buf).filename().string();
+                post_json_to_ui("{\"type\":\"preset_io\",\"ok\":true,\"action\":\"import\",\"file\":\"" +
+                                json_escape(fname) + "\",\"json\":\"" + json_escape(raw) + "\"}");
+            }
+            else
+            {
+                post_json_to_ui("{\"type\":\"preset_io\",\"ok\":false,\"action\":\"import\",\"error\":\"Could not read file\"}");
+            }
+        }
     }
     else if (cmd == "open_logs")
     {

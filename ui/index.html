@@ -264,6 +264,29 @@
               <span>24h Historical Weather (Follow Sim UTC)</span>
             </label>
           </div>
+          <div class="utc-readout" id="utcReadout">Sim UTC: --</div>
+        </div>
+
+        <!-- Presets (Built-in, Custom, Export & Import) -->
+        <div class="settings-section">
+          <div class="section-heading">Atmosphere &amp; Cloud Presets</div>
+          <div class="sb-form-row">
+            <select id="selPreset" class="select-input" style="flex:1"></select>
+            <button type="button" class="btn-primary" id="btnApplyPreset">Apply</button>
+            <button type="button" class="btn-secondary" id="btnDeletePreset" title="Delete selected custom preset">Delete</button>
+          </div>
+          <div class="sb-form-row" style="margin-top:8px">
+            <input type="text" id="inpPresetName" class="text-input" placeholder="New preset name..." />
+            <button type="button" class="btn-secondary" id="btnSavePreset">Save</button>
+            <button type="button" class="btn-secondary" id="btnExportPreset">Export</button>
+            <button type="button" class="btn-secondary" id="btnImportPreset">Import</button>
+          </div>
+          <div class="sb-status-box" id="presetStatus">Select a built-in preset or save/share your own JSON preset.</div>
+        </div>
+
+        <!-- Atmosphere & Visibility Tuning -->
+        <div class="settings-section">
+          <div class="section-heading">Atmosphere &amp; Visibility Tuning</div>
           <div class="select-row">
             <label for="selNightFog">Night Fog / Haze Behavior</label>
             <select id="selNightFog" class="select-input">
@@ -272,12 +295,47 @@
               <option value="2">Full Physical (Exact NWP Visibility)</option>
             </select>
           </div>
-          <div class="slider-row" style="margin-top:8px">
-            <label for="sldTwilightDark">Twilight Sky Darkening</label>
-            <input type="range" id="sldTwilightDark" min="0" max="100" value="50" />
-            <span class="slider-val" id="valTwilightDark">50%</span>
+          <div class="select-row" style="margin-top:8px">
+            <label for="selAerosolMode">Aerosol Air Mass Profile</label>
+            <select id="selAerosolMode" class="select-input">
+              <option value="0" selected>Auto (Climate &amp; Weather)</option>
+              <option value="1">Clean Maritime (Bright &amp; Crisp)</option>
+              <option value="2">Continental (Bluish Haze)</option>
+              <option value="3">Arid / Dust &amp; Smoke (Warm Haze)</option>
+            </select>
           </div>
-          <div class="utc-readout" id="utcReadout">Sim UTC: --</div>
+          <div class="slider-list" style="margin-top:10px">
+            <div class="slider-row">
+              <label for="sldSkyClarity">Sky Clarity (Rayleigh)</label>
+              <input type="range" id="sldSkyClarity" min="0" max="100" value="50" />
+              <span class="slider-val" id="valSkyClarity">50%</span>
+            </div>
+            <div class="slider-row">
+              <label for="sldOzone">Ozone / Sunset Richness</label>
+              <input type="range" id="sldOzone" min="0" max="100" value="50" />
+              <span class="slider-val" id="valOzone">50%</span>
+            </div>
+            <div class="slider-row">
+              <label for="sldHazeDensity">Haze Density Scale</label>
+              <input type="range" id="sldHazeDensity" min="0" max="100" value="50" />
+              <span class="slider-val" id="valHazeDensity">50%</span>
+            </div>
+            <div class="slider-row">
+              <label for="sldSunGlare">Sun Glare / Halo (Mie g)</label>
+              <input type="range" id="sldSunGlare" min="0" max="100" value="50" />
+              <span class="slider-val" id="valSunGlare">50%</span>
+            </div>
+            <div class="slider-row">
+              <label for="sldTwilightDark">Twilight Sky Darkening</label>
+              <input type="range" id="sldTwilightDark" min="0" max="100" value="50" />
+              <span class="slider-val" id="valTwilightDark">50%</span>
+            </div>
+            <div class="slider-row">
+              <label for="sldMoonBright">Night Moonlight Brightness</label>
+              <input type="range" id="sldMoonBright" min="0" max="100" value="50" />
+              <span class="slider-val" id="valMoonBright">50%</span>
+            </div>
+          </div>
         </div>
 
         <!-- Cloud Structure Sliders -->
