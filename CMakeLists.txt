@@ -59,7 +59,9 @@ target_compile_options(ClearStreamWX PRIVATE /W4 /permissive- /utf-8)
 set_target_properties(ClearStreamWX PROPERTIES
     PREFIX ""
     SUFFIX ".addon64"
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 
 add_executable(ClearStreamWXApp WIN32
@@ -80,10 +82,10 @@ target_compile_definitions(ClearStreamWXApp PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
 target_compile_options(ClearStreamWXApp PRIVATE /W4 /permissive- /utf-8)
 set_target_properties(ClearStreamWXApp PROPERTIES
     OUTPUT_NAME "ClearStreamWX"
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 add_custom_command(TARGET ClearStreamWXApp POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/ui"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/ui" "${CMAKE_BINARY_DIR}/ui"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/third_party/maplibre/maplibre-gl.js" "${CMAKE_BINARY_DIR}/ui/maplibre-gl.js"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/third_party/maplibre/maplibre-gl.css" "${CMAKE_BINARY_DIR}/ui/maplibre-gl.css")
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/bin/ui"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/ui" "${CMAKE_BINARY_DIR}/bin/ui"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/third_party/maplibre/maplibre-gl.js" "${CMAKE_BINARY_DIR}/bin/ui/maplibre-gl.js"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/third_party/maplibre/maplibre-gl.css" "${CMAKE_BINARY_DIR}/bin/ui/maplibre-gl.css")
