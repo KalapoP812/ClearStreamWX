@@ -1718,6 +1718,18 @@
     });
   }
 
+  function refreshAfterFocus() {
+    if (typeof map !== "undefined" && map) {
+      map.resize();
+      if (mapLoaded) renderWeatherLayers();
+    }
+    renderVerticalProfile();
+  }
+  window.addEventListener("focus", refreshAfterFocus);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refreshAfterFocus();
+  });
+
   updateStatusAndTelemetryUI();
   renderVerticalProfile();
   postToHost({ cmd: "ready" });

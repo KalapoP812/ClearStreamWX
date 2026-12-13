@@ -47,9 +47,15 @@ cswx::WeatherSettings g_settings;
 uint32_t g_last_seq = 0;
 
 HWND g_hwnd = nullptr;
+ICoreWebView2Environment *g_wv_env = nullptr;
 ICoreWebView2Controller *g_controller = nullptr;
 ICoreWebView2 *g_webview = nullptr;
 bool g_ui_ready = false;
+bool g_wv_initializing = false;
+ULONGLONG g_wv_nav_start_ms = 0;
+int g_wv_retry_count = 0;
+constexpr int kMaxWvRetries = 6;
+constexpr UINT kRetryTimerId = 2;
 
 std::mutex g_sb_mutex;
 std::string g_sb_result_json;
@@ -692,6 +698,9 @@ void handle_ui_message(const std::string &msg)
     if (cmd == "ready")
     {
         g_ui_ready = true;
+        g_wv_retry_count = 0;
+        if (g_hwnd)
+            KillTimer(g_hwnd, kRetryTimerId);
         if (auto *st = g_ipc.ptr())
         {
             st->ui_heartbeat_ms = GetTickCount64();
@@ -1014,20 +1023,114 @@ public:
     }
 };
 
+void start_webview_init();
+void create_webview_controller();
+
+void sync_webview_bounds_and_visibility(HWND hwnd)
+{
+    if (!g_controller || !hwnd)
+        return;
+    if (IsIconic(hwnd))
+    {
+        g_controller->put_IsVisible(FALSE);
+        return;
+    }
+    RECT rc = {};
+    GetClientRect(hwnd, &rc);
+    if (rc.right > rc.left && rc.bottom > rc.top)
+        g_controller->put_Bounds(rc);
+    g_controller->put_IsVisible(TRUE);
+    g_controller->NotifyParentWindowPositionChanged();
+}
+
+void release_webview_objects(bool release_env)
+{
+    g_ui_ready = false;
+    if (g_webview)
+    {
+        g_webview->Release();
+        g_webview = nullptr;
+    }
+    if (g_controller)
+    {
+        g_controller->Close();
+        g_controller->Release();
+        g_controller = nullptr;
+    }
+    if (release_env && g_wv_env)
+    {
+        g_wv_env->Release();
+        g_wv_env = nullptr;
+    }
+}
+
+void schedule_webview_retry()
+{
+    if (!g_hwnd || g_ui_ready || g_wv_retry_count >= kMaxWvRetries)
+        return;
+    ++g_wv_retry_count;
+    SetTimer(g_hwnd, kRetryTimerId, 750, nullptr);
+}
+
+class NavCompletedHandler : public ComCallback<ICoreWebView2NavigationCompletedEventHandler>
+{
+public:
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *args) override
+    {
+        BOOL ok = TRUE;
+        if (args)
+            args->get_IsSuccess(&ok);
+        if (!ok && !g_ui_ready)
+            schedule_webview_retry();
+        return S_OK;
+    }
+};
+
+class ProcessFailedHandler : public ComCallback<ICoreWebView2ProcessFailedEventHandler>
+{
+public:
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2 *, ICoreWebView2ProcessFailedEventArgs *args) override
+    {
+        COREWEBVIEW2_PROCESS_FAILED_KIND kind = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+        if (args)
+            args->get_ProcessFailedKind(&kind);
+        if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED)
+        {
+            release_webview_objects(true);
+            g_wv_initializing = false;
+            g_wv_retry_count = 0;
+            schedule_webview_retry();
+        }
+        else if (g_webview)
+        {
+            g_ui_ready = false;
+            g_wv_nav_start_ms = GetTickCount64();
+            g_webview->Navigate(L"https://clearstream.local/index.html");
+        }
+        return S_OK;
+    }
+};
+
 class ControllerCompletedHandler : public ComCallback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>
 {
 public:
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT result, ICoreWebView2Controller *controller) override
     {
+        g_wv_initializing = false;
         if (FAILED(result) || !controller)
+        {
+            schedule_webview_retry();
             return S_OK;
+        }
+        if (!g_hwnd || !IsWindow(g_hwnd))
+            return S_OK;
+
+        release_webview_objects(false);
         g_controller = controller;
         g_controller->AddRef();
         g_controller->get_CoreWebView2(&g_webview);
 
-        RECT rc = {};
-        GetClientRect(g_hwnd, &rc);
-        g_controller->put_Bounds(rc);
+        sync_webview_bounds_and_visibility(g_hwnd);
 
         if (g_webview)
         {
@@ -1055,6 +1158,15 @@ public:
             g_webview->add_WebMessageReceived(mh, &tok);
             mh->Release();
 
+            auto *nh = new NavCompletedHandler();
+            g_webview->add_NavigationCompleted(nh, &tok);
+            nh->Release();
+
+            auto *pf = new ProcessFailedHandler();
+            g_webview->add_ProcessFailed(pf, &tok);
+            pf->Release();
+
+            g_wv_nav_start_ms = GetTickCount64();
             g_webview->Navigate(L"https://clearstream.local/index.html");
         }
         return S_OK;
@@ -1068,17 +1180,66 @@ public:
     {
         if (FAILED(result) || !env)
         {
-            MessageBoxW(g_hwnd,
-                        L"Microsoft Edge WebView2 Runtime could not be initialized.",
-                        L"ClearStream WX", MB_OK | MB_ICONERROR);
+            g_wv_initializing = false;
+            if (g_wv_retry_count < kMaxWvRetries)
+            {
+                schedule_webview_retry();
+            }
+            else
+            {
+                MessageBoxW(g_hwnd,
+                            L"Microsoft Edge WebView2 Runtime could not be initialized.",
+                            L"ClearStream WX", MB_OK | MB_ICONERROR);
+            }
             return S_OK;
         }
-        auto *ch = new ControllerCompletedHandler();
-        env->CreateCoreWebView2Controller(g_hwnd, ch);
-        ch->Release();
+        if (g_wv_env)
+            g_wv_env->Release();
+        g_wv_env = env;
+        g_wv_env->AddRef();
+        create_webview_controller();
         return S_OK;
     }
 };
+
+void create_webview_controller()
+{
+    if (!g_wv_env || !g_hwnd || !IsWindow(g_hwnd))
+    {
+        g_wv_initializing = false;
+        return;
+    }
+    g_wv_initializing = true;
+    auto *ch = new ControllerCompletedHandler();
+    const HRESULT hr = g_wv_env->CreateCoreWebView2Controller(g_hwnd, ch);
+    ch->Release();
+    if (FAILED(hr))
+    {
+        g_wv_initializing = false;
+        schedule_webview_retry();
+    }
+}
+
+void start_webview_init()
+{
+    if (g_wv_initializing || !g_hwnd || !IsWindow(g_hwnd))
+        return;
+    if (g_wv_env)
+    {
+        create_webview_controller();
+        return;
+    }
+    g_wv_initializing = true;
+    const auto user_data = cswx::data_dir() / "WebView2";
+    auto *eh = new EnvCompletedHandler();
+    const HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, user_data.c_str(), nullptr, eh);
+    eh->Release();
+    if (FAILED(hr))
+    {
+        g_wv_initializing = false;
+        schedule_webview_retry();
+    }
+}
 
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -1087,9 +1248,41 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_SIZE:
         if (g_controller)
         {
-            RECT rc = {};
-            GetClientRect(hwnd, &rc);
-            g_controller->put_Bounds(rc);
+            if (wp == SIZE_MINIMIZED)
+                g_controller->put_IsVisible(FALSE);
+            else
+                sync_webview_bounds_and_visibility(hwnd);
+        }
+        return 0;
+
+    case WM_MOVE:
+    case WM_EXITSIZEMOVE:
+        if (g_controller)
+            g_controller->NotifyParentWindowPositionChanged();
+        return 0;
+
+    case WM_SHOWWINDOW:
+        if (wp && g_controller)
+            sync_webview_bounds_and_visibility(hwnd);
+        return 0;
+
+    case WM_ACTIVATE:
+        if (LOWORD(wp) != WA_INACTIVE)
+        {
+            if (g_controller)
+            {
+                sync_webview_bounds_and_visibility(hwnd);
+                if (!g_ui_ready && g_webview && g_wv_nav_start_ms != 0 &&
+                    (GetTickCount64() - g_wv_nav_start_ms) > 1500ULL)
+                {
+                    g_wv_nav_start_ms = GetTickCount64();
+                    g_webview->Navigate(L"https://clearstream.local/index.html");
+                }
+            }
+            else if (!g_wv_initializing)
+            {
+                start_webview_init();
+            }
         }
         return 0;
 
@@ -1101,8 +1294,43 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case WM_TIMER:
+        if (wp == kRetryTimerId)
+        {
+            KillTimer(hwnd, kRetryTimerId);
+            if (!g_ui_ready)
+            {
+                if (g_webview)
+                {
+                    sync_webview_bounds_and_visibility(hwnd);
+                    g_wv_nav_start_ms = GetTickCount64();
+                    g_webview->Navigate(L"https://clearstream.local/index.html");
+                }
+                else
+                {
+                    start_webview_init();
+                }
+            }
+            return 0;
+        }
         if (wp == kTimerId)
         {
+            // Watchdog: if WebView2 stalled during rapid Alt-Tab to fullscreen MSFS, recover automatically.
+            if (!g_ui_ready && !IsIconic(hwnd))
+            {
+                const ULONGLONG now = GetTickCount64();
+                if (g_webview && g_wv_nav_start_ms != 0 && (now - g_wv_nav_start_ms) > 4000ULL &&
+                    g_wv_retry_count < kMaxWvRetries)
+                {
+                    ++g_wv_retry_count;
+                    sync_webview_bounds_and_visibility(hwnd);
+                    g_wv_nav_start_ms = now;
+                    g_webview->Navigate(L"https://clearstream.local/index.html");
+                }
+                else if (!g_controller && !g_wv_initializing && g_wv_retry_count < kMaxWvRetries)
+                {
+                    start_webview_init();
+                }
+            }
             if (auto *st = g_ipc.ptr())
             {
                 st->ui_heartbeat_ms = GetTickCount64();
@@ -1168,23 +1396,14 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_DESTROY:
         KillTimer(hwnd, kTimerId);
+        KillTimer(hwnd, kRetryTimerId);
         // Disable dynamic injection & restore stock MSFS weather whenever app closes
         g_settings.dynamic_clouds = false;
         cswx::save_settings_ini(g_settings);
         g_ipc.write_settings(g_settings);
         if (auto *st = g_ipc.ptr())
             st->ui_heartbeat_ms = 0;
-        if (g_webview)
-        {
-            g_webview->Release();
-            g_webview = nullptr;
-        }
-        if (g_controller)
-        {
-            g_controller->Close();
-            g_controller->Release();
-            g_controller = nullptr;
-        }
+        release_webview_objects(true);
         PostQuitMessage(0);
         return 0;
     }
@@ -1245,10 +1464,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow)
     UpdateWindow(g_hwnd);
     SetTimer(g_hwnd, kTimerId, 150, nullptr);
 
-    const auto user_data = cswx::data_dir() / "WebView2";
-    auto *eh = new EnvCompletedHandler();
-    CreateCoreWebView2EnvironmentWithOptions(nullptr, user_data.c_str(), nullptr, eh);
-    eh->Release();
+    start_webview_init();
 
     MSG msg = {};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0)
