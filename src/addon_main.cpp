@@ -827,8 +827,8 @@ std::mutex g_wet_exec_mutex;
 reshade::api::device *g_wet_exec_dev = nullptr;
 std::unordered_map<uint64_t, std::vector<WetUploadTarget>> g_cmd_wet_uploads;
 std::vector<FrameWetCb> g_pending_wet_cbs;
-std::vector<FrameWetCb> g_pending_fog_cbs;
-std::vector<FrameWetCb> g_pending_light_cbs;
+std::unordered_map<uint64_t, std::vector<FrameWetCb>> g_pending_fog_cbs;
+std::unordered_map<uint64_t, std::vector<FrameWetCb>> g_pending_light_cbs;
 
 struct TrackedCbBuf
 {
@@ -1747,19 +1747,21 @@ void on_destroy_resource(reshade::api::device *dev, reshade::api::resource res)
                 }
                 if (!g_pending_fog_cbs.empty())
                 {
-                    g_pending_fog_cbs.erase(
-                        std::remove_if(g_pending_fog_cbs.begin(), g_pending_fog_cbs.end(),
-                                       [&](const FrameWetCb &e) { return e.buf == res.handle; }),
-                        g_pending_fog_cbs.end());
+                    for (auto it = g_pending_fog_cbs.begin(); it != g_pending_fog_cbs.end();)
+                    {
+                        std::erase_if(it->second, [&](const FrameWetCb &e) { return e.buf == res.handle; });
+                        it = it->second.empty() ? g_pending_fog_cbs.erase(it) : std::next(it);
+                    }
                     if (g_pending_fog_cbs.empty())
                         g_has_pending_fog_cbs.store(false, std::memory_order_release);
                 }
                 if (!g_pending_light_cbs.empty())
                 {
-                    g_pending_light_cbs.erase(
-                        std::remove_if(g_pending_light_cbs.begin(), g_pending_light_cbs.end(),
-                                       [&](const FrameWetCb &e) { return e.buf == res.handle; }),
-                        g_pending_light_cbs.end());
+                    for (auto it = g_pending_light_cbs.begin(); it != g_pending_light_cbs.end();)
+                    {
+                        std::erase_if(it->second, [&](const FrameWetCb &e) { return e.buf == res.handle; });
+                        it = it->second.empty() ? g_pending_light_cbs.erase(it) : std::next(it);
+                    }
                     if (g_pending_light_cbs.empty())
                         g_has_pending_light_cbs.store(false, std::memory_order_release);
                 }
@@ -2215,7 +2217,7 @@ void patch_twilight_light_cbs_batch(reshade::api::device *dev, const std::vector
                 float written_moon[3] = {};
             };
             static std::mutex s_light_cache_mutex;
-            static std::array<LightCbCacheEntry, 32> s_light_cache{};
+            static std::array<LightCbCacheEntry, 256> s_light_cache{};
             static size_t s_light_cache_next = 0;
 
             float desired_sun[3] = {};
@@ -2244,7 +2246,7 @@ void patch_twilight_light_cbs_batch(reshade::api::device *dev, const std::vector
                 };
                 if (!slot)
                 {
-                    slot = &s_light_cache[s_light_cache_next++ & 31u];
+                    slot = &s_light_cache[s_light_cache_next++ & 255u];
                     *slot = LightCbCacheEntry{};
                     slot->buf = buf;
                     slot->offset = cbs[j].offset;
@@ -2893,6 +2895,17 @@ void on_reset_command_list(reshade::api::command_list *cmd)
         tl_wet_pending_cmd = 0;
     if (!tl_gfx_tables.empty())
         tl_gfx_tables.erase(native);
+    if (g_has_pending_fog_cbs.load(std::memory_order_relaxed) ||
+        g_has_pending_light_cbs.load(std::memory_order_relaxed))
+    {
+        const std::lock_guard wlock(g_wet_exec_mutex);
+        g_pending_fog_cbs.erase(native);
+        if (g_pending_fog_cbs.empty())
+            g_has_pending_fog_cbs.store(false, std::memory_order_release);
+        g_pending_light_cbs.erase(native);
+        if (g_pending_light_cbs.empty())
+            g_has_pending_light_cbs.store(false, std::memory_order_release);
+    }
     if (!tl_wet_pending_tbls.empty())
         tl_wet_pending_tbls.erase(native);
     if (!g_wet_is_upload.load(std::memory_order_relaxed))
@@ -2908,7 +2921,9 @@ void on_execute_command_list(reshade::api::command_queue *queue, reshade::api::c
     if (!queue || !cmd)
         return;
 
-    // 1. Volumetric Fog, Mist & Haze (SkyAtmosphere CB drain-once batch)
+    const uint64_t cmd_native = cmd->get_native();
+
+    // 1. Volumetric Fog, Mist & Haze (SkyAtmosphere CB per-command-list batch — prevents cross-queue races)
     if (g_fog_override_active.load(std::memory_order_acquire) &&
         g_has_pending_fog_cbs.load(std::memory_order_acquire))
     {
@@ -2919,9 +2934,17 @@ void on_execute_command_list(reshade::api::command_queue *queue, reshade::api::c
             tl_fog_snap.clear();
             {
                 const std::lock_guard wlock(g_wet_exec_mutex);
-                if (!g_pending_fog_cbs.empty() && (dev == g_upload_dev || dev == g_wet_exec_dev))
-                    tl_fog_snap.swap(g_pending_fog_cbs);
-                g_has_pending_fog_cbs.store(false, std::memory_order_release);
+                if (dev == g_upload_dev || dev == g_wet_exec_dev)
+                {
+                    const auto it = g_pending_fog_cbs.find(cmd_native);
+                    if (it != g_pending_fog_cbs.end())
+                    {
+                        tl_fog_snap.swap(it->second);
+                        g_pending_fog_cbs.erase(it);
+                    }
+                }
+                if (g_pending_fog_cbs.empty())
+                    g_has_pending_fog_cbs.store(false, std::memory_order_release);
             }
             if (!tl_fog_snap.empty())
             {
@@ -2935,7 +2958,7 @@ void on_execute_command_list(reshade::api::command_queue *queue, reshade::api::c
         }
     }
 
-    // 1b. Neutral twilight sky brightness scaling (LightCB drain-once, never double-multiplied)
+    // 1b. Neutral twilight sky brightness scaling (LightCB per-command-list, never double-multiplied)
     if (g_fog_override_active.load(std::memory_order_acquire) &&
         g_has_pending_light_cbs.load(std::memory_order_acquire))
     {
@@ -2946,9 +2969,17 @@ void on_execute_command_list(reshade::api::command_queue *queue, reshade::api::c
             tl_l_snap.clear();
             {
                 const std::lock_guard wlock(g_wet_exec_mutex);
-                if (!g_pending_light_cbs.empty() && (dev == g_upload_dev || dev == g_wet_exec_dev))
-                    tl_l_snap.swap(g_pending_light_cbs);
-                g_has_pending_light_cbs.store(false, std::memory_order_release);
+                if (dev == g_upload_dev || dev == g_wet_exec_dev)
+                {
+                    const auto it = g_pending_light_cbs.find(cmd_native);
+                    if (it != g_pending_light_cbs.end())
+                    {
+                        tl_l_snap.swap(it->second);
+                        g_pending_light_cbs.erase(it);
+                    }
+                }
+                if (g_pending_light_cbs.empty())
+                    g_has_pending_light_cbs.store(false, std::memory_order_release);
             }
             if (!tl_l_snap.empty())
             {
@@ -4812,11 +4843,13 @@ void handle_atmo_table(reshade::api::command_list *cmd, const BoundSlot &cb_tbl)
     if (need_light)
         patch_twilight_light_cbs_batch(cmd->get_device(), tl_cands, fo.twilight_sun_mul, fo.moon_mul);
     {
+        const uint64_t cmd_native = cmd->get_native();
         const std::lock_guard wlock(g_wet_exec_mutex);
+        auto &fog_vec = g_pending_fog_cbs[cmd_native];
         for (const auto &c : tl_cands)
         {
             bool exists = false;
-            for (const auto &e : g_pending_fog_cbs)
+            for (const auto &e : fog_vec)
             {
                 if (e.buf == c.buf && e.offset == c.offset)
                 {
@@ -4824,17 +4857,18 @@ void handle_atmo_table(reshade::api::command_list *cmd, const BoundSlot &cb_tbl)
                     break;
                 }
             }
-            if (!exists && g_pending_fog_cbs.size() < 64u)
-                g_pending_fog_cbs.push_back(c);
+            if (!exists && fog_vec.size() < 64u)
+                fog_vec.push_back(c);
         }
-        if (!g_pending_fog_cbs.empty())
+        if (!fog_vec.empty())
             g_has_pending_fog_cbs.store(true, std::memory_order_release);
         if (need_light)
         {
+            auto &light_vec = g_pending_light_cbs[cmd_native];
             for (const auto &c : tl_cands)
             {
                 bool exists = false;
-                for (const auto &e : g_pending_light_cbs)
+                for (const auto &e : light_vec)
                 {
                     if (e.buf == c.buf && e.offset == c.offset)
                     {
@@ -4842,10 +4876,10 @@ void handle_atmo_table(reshade::api::command_list *cmd, const BoundSlot &cb_tbl)
                         break;
                     }
                 }
-                if (!exists && g_pending_light_cbs.size() < 64u)
-                    g_pending_light_cbs.push_back(c);
+                if (!exists && light_vec.size() < 64u)
+                    light_vec.push_back(c);
             }
-            if (!g_pending_light_cbs.empty())
+            if (!light_vec.empty())
                 g_has_pending_light_cbs.store(true, std::memory_order_release);
         }
     }
