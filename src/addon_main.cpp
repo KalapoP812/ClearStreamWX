@@ -970,16 +970,20 @@ std::atomic<bool> g_has_cb_buf_info{false};
 std::atomic<uint64_t> g_cb_buf_gen{1};
 std::unordered_map<uint64_t, BoundSlot> g_cmd_cb_table;
 uint32_t g_cb_table_param = UINT32_MAX;
+uint32_t g_cb0_slot = UINT32_MAX;  // User/METAR (768..10528 B)
 uint32_t g_cb1_slot = UINT32_MAX;  // Global (4864 B)
 uint32_t g_cb2_slot = UINT32_MAX;  // PostProcess (256 B)
+std::atomic<uint64_t> g_cb0_expected_size{0};
 std::atomic<uint64_t> g_cb1_expected_size{0};
 std::atomic<uint64_t> g_cb2_expected_size{0};
 std::atomic<uint64_t> g_snow_cb1_expected_size{0};
 std::atomic<uint64_t> g_snow_cb2_expected_size{0};
+CbBinding g_last_cb0{};
 CbBinding g_last_cb1{};
 CbBinding g_last_cb2{};
 bool g_cb1_needs_barrier = false;
 bool g_cb2_needs_barrier = false;
+std::atomic<bool> g_metar_rain_logged{false};
 
 bool pre_capture_pending()
 {
@@ -997,13 +1001,15 @@ bool is_supported_snow_fmt(reshade::api::format fmt)
            fmt == reshade::api::format::b8g8r8a8_unorm || fmt == reshade::api::format::r32g32b32a32_float;
 }
 
-bool matches_target_cb_size(uint64_t sz, uint64_t s1, uint64_t s2, uint64_t s3, uint64_t s4, uint64_t s5)
+bool matches_target_cb_size(uint64_t sz, uint64_t s0, uint64_t s1, uint64_t s2, uint64_t s3, uint64_t s4, uint64_t s5)
 {
     if (sz == UINT64_MAX)
         return true;
     if (s1 == 0 || s2 == 0)
         return true;
     if (sz == s1 || sz == s2)
+        return true;
+    if (s0 != 0 && sz == s0)
         return true;
     if (s3 != 0 && sz == s3)
         return true;
@@ -1503,10 +1509,14 @@ void on_destroy_device(reshade::api::device *dev)
             a.store(0, std::memory_order_relaxed);
         g_cb_heap_count.store(0, std::memory_order_release);
         g_cb_table_param = UINT32_MAX;
+        g_cb0_slot = UINT32_MAX;
         g_cb1_slot = UINT32_MAX;
         g_cb2_slot = UINT32_MAX;
+        g_cb0_expected_size.store(0, std::memory_order_relaxed);
         g_cb1_expected_size.store(0, std::memory_order_relaxed);
         g_cb2_expected_size.store(0, std::memory_order_relaxed);
+        g_last_cb0 = {};
+        g_metar_rain_logged.store(false, std::memory_order_relaxed);
         g_snow_cb1_expected_size.store(0, std::memory_order_relaxed);
         g_snow_cb2_expected_size.store(0, std::memory_order_relaxed);
         g_wet_cb1_expected_size.store(0, std::memory_order_relaxed);
@@ -2323,6 +2333,7 @@ bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, cons
         if (!g_tracking_cb.load(std::memory_order_relaxed))
             return false;
 
+        const uint64_t s0 = g_cb0_expected_size.load(std::memory_order_relaxed);
         const uint64_t s1 = g_cb1_expected_size.load(std::memory_order_relaxed);
         const uint64_t s2 = g_cb2_expected_size.load(std::memory_order_relaxed);
         const uint64_t s3 = g_snow_cb1_expected_size.load(std::memory_order_relaxed);
@@ -2353,7 +2364,7 @@ bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, cons
             bool any_match = false;
             for (uint32_t k = 0; k < u.count; ++k)
             {
-                if (br[k].buffer.handle != 0 && matches_target_cb_size(br[k].size, s1, s2, s3, s4, s5))
+                if (br[k].buffer.handle != 0 && matches_target_cb_size(br[k].size, s0, s1, s2, s3, s4, s5))
                 {
                     any_match = true;
                     break;
@@ -2370,7 +2381,9 @@ bool on_update_descriptor_tables(reshade::api::device *dev, uint32_t count, cons
 
             for (uint32_t k = 0; k < u.count; ++k)
             {
-                if (br[k].buffer.handle != 0 && matches_target_cb_size(br[k].size, s1, s2, s3, s4, s5))
+                if (br[k].buffer.handle != 0 &&
+                    (matches_target_cb_size(br[k].size, s0, s1, s2, s3, s4, s5) ||
+                     (k == 0 && s0 != 0 && br[k].size >= 256u && br[k].size <= 16384u)))
                 {
                     note_cb_buffer_live(dev, br[k].buffer);
                     tl_updates.push_back({ heap.handle, base_off + k, { br[k].buffer.handle, br[k].offset, br[k].size } });
@@ -3636,7 +3649,7 @@ double wrap_unit_delta(double a, double b)
 }
 
 const char *detect_transform_divergence(const CbTransform &cur, const CbTransform &ref, double cur_lat, double cur_lon,
-                                        double ref_lat, double ref_lon, double u_tol = 0.004, double deg_tol = 0.04)
+                                        double ref_lat, double ref_lon, double u_tol = 0.0012, double deg_tol = 0.010)
 {
     if (!ref.valid || !std::isfinite(ref_lat) || !std::isfinite(ref_lon))
         return "init";
@@ -3647,6 +3660,12 @@ const char *detect_transform_divergence(const CbTransform &cur, const CbTransfor
     if (std::abs(cur.p0[0] - ref.p0[0]) > 5e-8f || std::abs(cur.p0[2] - ref.p0[2]) > 5e-8f ||
         std::abs(cur.p2[0] - ref.p2[0]) > 5e-8f || std::abs(cur.p2[2] - ref.p2[2]) > 5e-8f)
         return "origin-rebase";
+    for (int i = 0; i < 3; ++i)
+    {
+        if (std::abs(cur.g110[i] - ref.g110[i]) > 2e-4f || std::abs(cur.g111[i] - ref.g111[i]) > 2e-4f ||
+            std::abs(cur.g112[i] - ref.g112[i]) > 2e-4f)
+            return "axis-rotate";
+    }
     double cu = 0.0, cv = 0.0, ru = 0.0, rv = 0.0;
     compute_uv_cam(cur, cu, cv);
     compute_uv_cam(ref, ru, rv);
@@ -4132,10 +4151,10 @@ void build_worker()
             double cu = 0.0, cv = 0.0, bu = 0.0, bv = 0.0;
             compute_uv_cam(cb, cu, cv);
             compute_uv_cam(built_cb, bu, bv);
-            uv_moved = (wrap_unit_delta(cu, bu) >= 0.002 || wrap_unit_delta(cv, bv) >= 0.002);
+            uv_moved = (wrap_unit_delta(cu, bu) >= 0.001 || wrap_unit_delta(cv, bv) >= 0.001);
         }
         const bool moved = (div_reason == nullptr) &&
-                           (uv_moved || std::abs(grid_lat - built_lat) > 0.015 || std::abs(grid_lon - built_lon) > 0.015);
+                           (uv_moved || std::abs(grid_lat - built_lat) > 0.008 || std::abs(grid_lon - built_lon) > 0.008);
         const bool first_build = (g_staging_ready_seq.load(std::memory_order_relaxed) == 0);
         const bool settings_changed = (s_ver != built_settings_ver);
         const bool prov_changed = (prov_ver != built_prov_ver);
@@ -4169,7 +4188,7 @@ void build_worker()
         if (decode_cb_center(latest_cb, latest_lat, latest_lon))
         {
             const char *stale_div =
-                detect_transform_divergence(latest_cb, cb, latest_lat, latest_lon, grid_lat, grid_lon, 0.03, 0.20);
+                detect_transform_divergence(latest_cb, cb, latest_lat, latest_lon, grid_lat, grid_lon, 0.0012, 0.010);
             if (stale_div != nullptr)
             {
                 log_msg("intent [async-discard]: dropped stale async build (%s, built %.3f,%.3f vs live %.3f,%.3f)",
@@ -4183,8 +4202,8 @@ void build_worker()
         {
             const std::lock_guard lock(g_staging_mutex);
             if (cb_seq < g_staging_cb_seq && g_staging_cb.valid &&
-                detect_transform_divergence(g_staging_cb, cb, g_staging_lat, g_staging_lon, grid_lat, grid_lon, 0.03,
-                                            0.20) != nullptr)
+                detect_transform_divergence(g_staging_cb, cb, g_staging_lat, g_staging_lon, grid_lat, grid_lon, 0.0012,
+                                            0.010) != nullptr)
             {
                 discarded = true;
             }
@@ -4382,11 +4401,14 @@ bool read_cb_transform_direct(reshade::api::device *dev, const CbBinding &cb1, c
 }
 
 void resolve_live_cbs(uint64_t cmd_native, uint32_t slot1, const CbBinding &fb1, CbBinding &out1,
-                      uint32_t slot2, const CbBinding &fb2, CbBinding &out2)
+                      uint32_t slot2, const CbBinding &fb2, CbBinding &out2,
+                      uint32_t slot0 = UINT32_MAX, const CbBinding *fb0 = nullptr, CbBinding *out0 = nullptr)
 {
     out1 = fb1;
     out2 = fb2;
-    if (slot1 == UINT32_MAX && slot2 == UINT32_MAX)
+    if (out0 && fb0)
+        *out0 = *fb0;
+    if (slot1 == UINT32_MAX && slot2 == UINT32_MAX && slot0 == UINT32_MAX)
         return;
 
     BoundSlot slot{};
@@ -4412,11 +4434,56 @@ void resolve_live_cbs(uint64_t cmd_native, uint32_t slot1, const CbBinding &fb1,
         if (hit != g_cb_heap_slots.end())
         {
             CbBinding tmp{};
+            if (out0 && slot0 != UINT32_MAX && hit->second.get(slot.offset + slot0, tmp))
+                *out0 = tmp;
             if (slot1 != UINT32_MAX && hit->second.get(slot.offset + slot1, tmp))
                 out1 = tmp;
             if (slot2 != UINT32_MAX && hit->second.get(slot.offset + slot2, tmp))
                 out2 = tmp;
         }
+    }
+}
+
+void neutralize_metar_rain_bubbles(reshade::api::device *dev, const CbBinding &cb0)
+{
+    if (!dev || cb0.buf == 0)
+        return;
+    const auto desc = dev->get_resource_desc({ cb0.buf });
+    if (desc.heap != reshade::api::memory_heap::upload)
+        return;
+    const uint64_t avail = (cb0.offset < desc.buffer.size) ? (desc.buffer.size - cb0.offset) : 0ULL;
+    const uint64_t cb_len = (cb0.size != 0 && cb0.size != UINT64_MAX) ? std::min(cb0.size, avail) : avail;
+    if (cb_len < 176ULL) // Need at least cb0[6].x (off 96) + 1 entry cb0[10] (off 160..175)
+        return;
+    const uint64_t map_len = std::min<uint64_t>(cb_len, 2208ULL); // up to 128 METAR entries (cb0[10..137])
+    void *ptr = nullptr;
+    if (!dev->map_buffer_region({ cb0.buf }, cb0.offset, map_len, reshade::api::map_access::read_write, &ptr) || !ptr)
+        return;
+    auto *bytes = static_cast<uint8_t *>(ptr);
+    int32_t num_metars = 0;
+    std::memcpy(&num_metars, bytes + 96, sizeof(int32_t));
+    int patched = 0;
+    if (num_metars > 0 && num_metars <= 256)
+    {
+        const int max_entries = static_cast<int>((map_len - 160ULL) / 16ULL);
+        const int n = std::min(static_cast<int>(num_metars), std::min(128, max_entries));
+        const float kNoMetarRain = -1.0f;
+        for (int i = 0; i < n; ++i)
+        {
+            const size_t off = 160u + static_cast<size_t>(i) * 16u + 8u; // cb0[10 + i].z
+            float cur = -1.0f;
+            std::memcpy(&cur, bytes + off, sizeof(float));
+            if (cur != kNoMetarRain)
+            {
+                std::memcpy(bytes + off, &kNoMetarRain, sizeof(float));
+                ++patched;
+            }
+        }
+    }
+    dev->unmap_buffer_region({ cb0.buf });
+    if (patched > 0 && !g_metar_rain_logged.exchange(true, std::memory_order_relaxed))
+    {
+        log_msg("neutralized %d airport METAR rain bubble(s) in ch_cloudDensity cb0 (num_metars=%d)", patched, num_metars);
     }
 }
 
@@ -4439,8 +4506,8 @@ bool handle_snow_dispatch(reshade::api::command_list *cmd, uint64_t cmd_native, 
 
         std::array<reshade::api::resource, 8> srv_slot_res{};
         std::vector<reshade::api::resource> tex2d_snow;
-        uint32_t cb_param = UINT32_MAX, cb1_slot = UINT32_MAX, cb2_slot = UINT32_MAX;
-        CbBinding cb1_found{}, cb2_found{};
+        uint32_t cb_param = UINT32_MAX, cb0_slot = UINT32_MAX, cb1_slot = UINT32_MAX, cb2_slot = UINT32_MAX;
+        CbBinding cb0_found{}, cb1_found{}, cb2_found{};
 
         for (const auto &[param, slot] : it->second.tables)
         {
@@ -4489,7 +4556,13 @@ bool handle_snow_dispatch(reshade::api::command_list *cmd, uint64_t cmd_native, 
                         log_msg("ch_snowIceBlend CB slot param=%u idx=%u buf=0x%llx off=%llu size=%llu", param, k,
                                 static_cast<unsigned long long>(b.buf), static_cast<unsigned long long>(b.offset),
                                 static_cast<unsigned long long>(b.size));
-                        if (k == 1 && (b.size >= 4608 || b.size == UINT64_MAX))
+                        if (k == 0 && ((b.size >= 256 && b.size <= 16384) || b.size == UINT64_MAX))
+                        {
+                            cb_param = param;
+                            cb0_slot = k;
+                            cb0_found = b;
+                        }
+                        else if (k == 1 && (b.size >= 4608 || b.size == UINT64_MAX))
                         {
                             cb_param = param;
                             cb1_slot = k;
@@ -4946,8 +5019,8 @@ bool on_dispatch(reshade::api::command_list *cmd, uint32_t gx, uint32_t gy, uint
 
         std::array<reshade::api::resource, 8> srv_slot_res{};
         std::vector<reshade::api::resource> tex2d_rain, tex3d_256;
-        uint32_t cb_param = UINT32_MAX, cb1_slot = UINT32_MAX, cb2_slot = UINT32_MAX;
-        CbBinding cb1_found{}, cb2_found{};
+        uint32_t cb_param = UINT32_MAX, cb0_slot = UINT32_MAX, cb1_slot = UINT32_MAX, cb2_slot = UINT32_MAX;
+        CbBinding cb0_found{}, cb1_found{}, cb2_found{};
 
         auto inspect_srv = [&](const DescriptorEntry &e, uint32_t param, uint32_t k) {
             if (e.view_or_buf == 0)
@@ -5005,7 +5078,13 @@ bool on_dispatch(reshade::api::command_list *cmd, uint32_t gx, uint32_t gy, uint
                         log_msg("ch_cloudDensity CB slot param=%u idx=%u buf=0x%llx off=%llu size=%llu", param, k,
                                 static_cast<unsigned long long>(b.buf), static_cast<unsigned long long>(b.offset),
                                 static_cast<unsigned long long>(b.size));
-                        if (k == 1 && (b.size >= 4608 || b.size == UINT64_MAX))
+                        if (k == 0 && ((b.size >= 256 && b.size <= 16384) || b.size == UINT64_MAX))
+                        {
+                            cb_param = param;
+                            cb0_slot = k;
+                            cb0_found = b;
+                        }
+                        else if (k == 1 && (b.size >= 4608 || b.size == UINT64_MAX))
                         {
                             cb_param = param;
                             cb1_slot = k;
@@ -5061,12 +5140,16 @@ bool on_dispatch(reshade::api::command_list *cmd, uint32_t gx, uint32_t gy, uint
         {
             const std::lock_guard cblock(g_cb_mutex);
             g_cb_table_param = cb_param;
+            g_cb0_slot = cb0_slot;
             g_cb1_slot = cb1_slot;
             g_cb2_slot = cb2_slot;
+            g_cb0_expected_size.store((cb0_found.size != 0 && cb0_found.size != UINT64_MAX) ? cb0_found.size : 0,
+                                      std::memory_order_relaxed);
             g_cb1_expected_size.store((cb1_found.size != 0 && cb1_found.size != UINT64_MAX) ? cb1_found.size : 0,
                                       std::memory_order_relaxed);
             g_cb2_expected_size.store((cb2_found.size != 0 && cb2_found.size != UINT64_MAX) ? cb2_found.size : 0,
                                       std::memory_order_relaxed);
+            g_last_cb0 = cb0_found;
             g_last_cb1 = cb1_found;
             g_last_cb2 = cb2_found;
             if (cb_param != UINT32_MAX)
@@ -5143,17 +5226,21 @@ bool on_dispatch(reshade::api::command_list *cmd, uint32_t gx, uint32_t gy, uint
     }
 
     const ULONGLONG now_ms = GetTickCount64();
-    CbBinding cb1{}, cb2{};
-    resolve_live_cbs(cmd_native, g_cb1_slot, g_last_cb1, cb1, g_cb2_slot, g_last_cb2, cb2);
+    CbBinding cb0{}, cb1{}, cb2{};
+    resolve_live_cbs(cmd_native, g_cb1_slot, g_last_cb1, cb1, g_cb2_slot, g_last_cb2, cb2, g_cb0_slot, &g_last_cb0,
+                     &cb0);
+    // Neutralize MSFS airport METAR precipitation bubbles in ch_cloudDensity cb0 so all rain comes
+    // cleanly from ClearStreamWX's live DWD ICON / NOAA GFS rain map.
+    neutralize_metar_rain_bubbles(dev, cb0);
 
-    // 1. Read live CB transform directly on CPU (0ms lag); cache identical same-frame dispatches (< 8 ms).
+    // 1. Read live CB transform directly on CPU (0ms lag); cache only same-frame dual dispatches (< 2 ms).
     CbTransform live_cb{};
     uint64_t snap_seq = g_cb_snap_seq.load(std::memory_order_acquire);
     bool got_direct = false;
     const bool same_cb_bindings =
         (cb1.buf != 0 && cb2.buf != 0 && cb1.buf == g_last_read_cb1.buf && cb1.offset == g_last_read_cb1.offset &&
          cb2.buf == g_last_read_cb2.buf && cb2.offset == g_last_read_cb2.offset && g_last_read_cb.valid &&
-         (now_ms - g_last_cb_read_ms) < 8ULL);
+         (now_ms - g_last_cb_read_ms) < 2ULL);
     if (same_cb_bindings)
     {
         live_cb = g_last_read_cb;
